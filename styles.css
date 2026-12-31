@@ -650,6 +650,47 @@ input[type="checkbox"] {
   line-height: 1.5;
 }
 
+/* Lab Reports */
+input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+  font-size: 13px;
+  padding: 6px;
+}
+
+.lab-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lab-status-pending {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.lab-status-done {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(13, 148, 136, 0.35);
+}
+
+.lab-ai-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.lab-ai-adj {
+  background: var(--accent-soft);
+  border-color: rgba(13, 148, 136, 0.3);
+}
+
 @media (max-width: 540px) {
   .micro-grid { grid-template-columns: 1fr; }
 }
