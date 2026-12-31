@@ -1,4 +1,4 @@
-const CACHE_NAME = 'h27-pwa-v3';
+const CACHE_NAME = 'h27-pwa-v4';
 const APP_SHELL = [
   './',
   './index.html',
@@ -25,7 +25,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.hostname === 'api.github.com') {
+  if (event.request.method !== 'GET' || url.hostname === 'api.github.com' || url.hostname === 'api.nal.usda.gov') {
     return;
   }
   event.respondWith(
