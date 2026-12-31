@@ -493,6 +493,201 @@
     return { kcal, p, f, c, fib };
   }
 
+  function latestKnownWeight() {
+    const weighted = [...state.dailyLogs].filter((l) => l.weight && Number(l.weight) > 0).sort((a, b) => a.date.localeCompare(b.date));
+    if (weighted.length) return Number(weighted[weighted.length - 1].weight);
+    return (config.targets && config.targets.startWeightKg) || 82;
+  }
+
+  function calcDailyEnergy(dayEntry) {
+    const w = (dayEntry && dayEntry.weight && Number(dayEntry.weight) > 0) ? Number(dayEntry.weight) : latestKnownWeight();
+    const prof = config.profile || { age: 30, heightCm: 175, sex: 'male', deskFactor: 1.22 };
+    const bmr = 10 * w + 6.25 * (prof.heightCm || 175) - 5 * (prof.age || 30) + (prof.sex === 'female' ? -161 : 5);
+    const deskBase = Math.round(bmr * (prof.deskFactor || 1.22));
+
+    const watchActive = dayEntry && dayEntry.activeKcal ? Number(dayEntry.activeKcal) : 0;
+    if (watchActive > 0) {
+      const restBase = Math.round(bmr * 1.15);
+      return {
+        bmr: Math.round(bmr),
+        baseBurn: restBase,
+        walkBurn: 0,
+        gymBurn: 0,
+        activeBurn: Math.round(watchActive),
+        totalBurn: restBase + Math.round(watchActive),
+        sourceLabel: `Rest ${restBase} + Watch ${Math.round(watchActive)}`
+      };
+    }
+
+    // Walks / Steps
+    const acts = (dayEntry && dayEntry.activities) || {};
+    let walkCount = 0;
+    Object.keys(acts).forEach((k) => {
+      if (k.toLowerCase().includes('walk') && acts[k] && acts[k].done) walkCount += 1;
+    });
+    let walkBurn = walkCount * Math.round(0.68 * w);
+    const steps = dayEntry && dayEntry.steps ? Number(dayEntry.steps) : 0;
+    if (steps > 3000) {
+      const stepBurn = Math.round((steps - 3000) * 0.04 * (w / 80));
+      walkBurn = Math.max(walkBurn, stepBurn);
+    }
+
+    // Gym lifting + Zone 2 cardio
+    let gymBurn = 0;
+    const dayWos = (state.workouts || []).filter((wo) => wo.date === (dayEntry && dayEntry.date));
+    dayWos.forEach((wo) => {
+      if (wo.warmup) gymBurn += 35;
+      let setsCount = 0;
+      (wo.exercises || []).forEach((ex) => {
+        (ex.sets || []).forEach((s) => {
+          if (s.done || Number(s.w) > 0 || Number(s.r) > 0) setsCount += 1;
+        });
+      });
+      gymBurn += setsCount * Math.round(0.14 * w);
+      gymBurn += (Number(wo.cardioMin) || 0) * Math.round(0.105 * w);
+    });
+
+    const activeBurn = walkBurn + gymBurn;
+    return {
+      bmr: Math.round(bmr),
+      baseBurn: deskBase,
+      walkBurn,
+      gymBurn,
+      activeBurn,
+      totalBurn: deskBase + activeBurn,
+      sourceLabel: `Base ${deskBase} + Walk ${walkBurn} + Gym ${gymBurn}`
+    };
+  }
+
+  function calcAdaptiveRealBurn() {
+    const tr = calcRollingWeightTrend().points;
+    if (tr.length < 7) return null;
+    const recentPts = tr.slice(-14);
+    const startPt = recentPts[0];
+    const endPt = recentPts[recentPts.length - 1];
+    const days = Math.max(1, (new Date(endPt.date) - new Date(startPt.date)) / 86400000);
+    if (days < 6) return null;
+    const spanLogs = state.dailyLogs.filter((l) => !l.isBaseline && l.date >= startPt.date && l.date <= endPt.date);
+    const intakes = spanLogs.map((l) => calcAllDayMacros(l).kcal).filter((k) => k >= 1000);
+    if (intakes.length < 5) return null;
+    const avgIntake = intakes.reduce((a, b) => a + b, 0) / intakes.length;
+    const deltaKg = endPt.trend - startPt.trend;
+    return Math.round(avgIntake - (deltaKg * 7700) / days);
+  }
+
+  function calcCoachScorecard() {
+    const allSorted = [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date));
+    const real = allSorted.filter((l) => !l.isBaseline).slice(-7);
+    const sample = real.length ? real : allSorted.slice(-7);
+    const targets = config.targets || { waterL: 2.8, proteinTarget: 145, kcalTarget: 2800 };
+
+    if (!sample.length) {
+      return {
+        score: 0, grade: '--', badgeCls: '',
+        verdict: 'Log your first day to get automated coaching feedback.',
+        great: ['Ready to launch'], improve: ['Log today meals, water, and workout']
+      };
+    }
+
+    const great = [], improve = [];
+    let score = 0;
+
+    // 1. Nutrition & Balance (30 pts)
+    const daysWithKcal = sample.map((l) => ({ m: calcAllDayMacros(l), e: calcDailyEnergy(l) })).filter((x) => x.m.kcal > 0);
+    if (daysWithKcal.length) {
+      const avgIn = daysWithKcal.reduce((a, b) => a + b.m.kcal, 0) / daysWithKcal.length;
+      const avgBurn = daysWithKcal.reduce((a, b) => a + b.e.totalBurn, 0) / daysWithKcal.length;
+      const avgNet = avgIn - avgBurn;
+      const avgP = daysWithKcal.reduce((a, b) => a + b.m.p, 0) / daysWithKcal.length;
+
+      if (avgP >= 125) {
+        score += 15;
+        great.push(`Protein averaging ${Math.round(avgP)}g/day (strong lean-gain support).`);
+      } else {
+        score += Math.round((avgP / 125) * 15);
+        improve.push(`Protein is ${Math.round(avgP)}g/day — aim for ~135-145g by completing your scheduled protein servings.`);
+      }
+
+      if (avgNet >= 100 && avgNet <= 450) {
+        score += 15;
+        great.push(`Daily energy balance is +${Math.round(avgNet)} kcal/day (ideal steady lean-gain zone).`);
+      } else if (avgNet < 100) {
+        score += Math.max(4, Math.round(((avgIn / Math.max(1, avgBurn)) * 12)));
+        improve.push(`Net balance is ${Math.round(avgNet)} kcal/day (too low to gain weight) — complete pre-gym + bedtime meals.`);
+      } else {
+        score += 9;
+        improve.push(`Net surplus is high (+${Math.round(avgNet)} kcal/day) — trim added cooking fats to keep gains lean.`);
+      }
+    } else {
+      improve.push('Check off your meal items daily so nutrition & surplus can be scored.');
+    }
+
+    // 2. Gym Consistency (25 pts)
+    const wkStart = getMondayISO(todayISO());
+    const wkEnd = shiftISO(wkStart, 6);
+    const wkWo = state.workouts.filter((w) => !w.isBaseline && w.date >= wkStart && w.date <= wkEnd).length;
+    const gymPts = Math.min(25, Math.round((wkWo / 5) * 25));
+    score += gymPts;
+    if (wkWo >= 4) great.push(`${wkWo}/5 workouts logged this week — great consistency.`);
+    else if (real.length > 0) improve.push(`${wkWo}/5 workouts this week — lock in your 6:30 AM sessions (or use Travel Mode).`);
+
+    // 3. Hydration & Digestion (20 pts)
+    const waters = sample.map((l) => l.waterL).filter((v) => v != null);
+    const avgW = waters.length ? waters.reduce((a, b) => a + b, 0) / waters.length : 0;
+    const goalW = targets.waterL || 2.8;
+    score += Math.min(12, Math.round((avgW / goalW) * 12));
+    if (avgW >= 2.5) great.push(`Hydration averaging ${avgW.toFixed(2)} L/day.`);
+    else improve.push(`Hydration averaging ${avgW.toFixed(2)} L/day — tap +0.5L after waking and before meals toward ${goalW} L.`);
+
+    const refluxes = sample.map((l) => Number(l.reflux) || 0).filter((v) => v > 0);
+    const avgRef = refluxes.length ? refluxes.reduce((a, b) => a + b, 0) / refluxes.length : 2;
+    if (avgRef <= 2.0) {
+      score += 8;
+      great.push(`Digestion smooth (avg reflux/bloat ${avgRef.toFixed(1)}/5).`);
+    } else {
+      score += avgRef <= 3.0 ? 5 : 2;
+      improve.push(`Reflux/bloat averaged ${avgRef.toFixed(1)}/5 — keep dinner earlier pre-bed, avoid heavy triggers, and check spice tolerance.`);
+    }
+
+    // 4. Sleep & Recovery (15 pts)
+    const sleeps = sample.map((l) => Number(l.sleepHrs) || 0).filter((v) => v > 0);
+    const avgSlp = sleeps.length ? sleeps.reduce((a, b) => a + b, 0) / sleeps.length : 0;
+    const wakeOk = sample.filter((l) => l.activities && l.activities.wakeOnTime && l.activities.wakeOnTime.done).length;
+    if (avgSlp >= 7.5 && wakeOk >= Math.ceil(sample.length * 0.7)) {
+      score += 15;
+      great.push(`Strong sleep routine (${avgSlp.toFixed(1)}h avg, ${wakeOk}/${sample.length} on-schedule mornings).`);
+    } else {
+      score += Math.min(12, Math.round((avgSlp / 8) * 10 + (wakeOk / Math.max(1, sample.length)) * 5));
+      improve.push(`Sleep recovery: ${avgSlp.toFixed(1)}h avg (${wakeOk}/${sample.length} on-schedule) — zero naps + zero screens in bed.`);
+    }
+
+    // 5. Budget Discipline (10 pts)
+    const wkBrkSpend = state.expenses.filter((e) => e.date >= wkStart && e.date <= wkEnd && e.category === 'breakfast_snack')
+      .reduce((a, b) => a + (Number(b.price) || 0), 0);
+    const brkBudget = (config.budget && config.budget.weeklyBreakfastTarget) || 20;
+    if (wkBrkSpend <= brkBudget) {
+      score += 10;
+      great.push(`Personal breakfast/snack budget on target ($${wkBrkSpend.toFixed(2)} / $${brkBudget}).`);
+    } else {
+      score += 4;
+      improve.push(`Breakfast/snack spending is $${wkBrkSpend.toFixed(2)} vs $${brkBudget} weekly target.`);
+    }
+
+    score = Math.max(0, Math.min(100, score));
+    const grade = score >= 90 ? 'A+' : score >= 82 ? 'A' : score >= 74 ? 'B+' : score >= 65 ? 'B' : score >= 55 ? 'C+' : 'C';
+    const badgeCls = score >= 78 ? 'good' : (score >= 60 ? '' : 'warn');
+    const verdict = !real.length
+      ? 'Currently showing Baseline preview — start logging on Jan 4 for live weekly grading!'
+      : (score >= 82 ? "You're doing great — stay steady on this trajectory!"
+        : score >= 65 ? 'Solid momentum — fix the 1-2 items below to dial in lean mass & recovery.'
+          : 'Needs a reset on the highlighted habits below before pushing intensity.');
+
+    if (!great.length) great.push('Tracking started — keep logging daily!');
+    if (!improve.length) improve.push('Nothing glaring to fix right now — keep hitting progressive overload!');
+
+    return { score, grade, badgeCls, verdict, great, improve };
+  }
+
   function calcRollingWeightTrend() {
     const weighted = [...state.dailyLogs]
       .filter((l) => l.weight && Number(l.weight) > 0)
@@ -625,6 +820,8 @@
       waist: parseFloat(document.getElementById('inWaist').value) || null,
       sleepHrs: parseFloat(document.getElementById('inSleepHrs').value) || null,
       rhr: parseInt(document.getElementById('inRhr').value, 10) || null,
+      steps: parseInt(document.getElementById('inSteps').value, 10) || null,
+      activeKcal: parseInt(document.getElementById('inActiveKcal').value, 10) || null,
       reflux: parseInt(document.getElementById('inReflux').value, 10) || 1,
       energy: parseInt(document.getElementById('inEnergy').value, 10) || 6,
       waterL: Math.max(0, Math.round((parseFloat(document.getElementById('inWaterL').value) || 0) * 100) / 100),
@@ -893,6 +1090,8 @@
     document.getElementById('inWaist').value = source && source.waist ? source.waist : '';
     document.getElementById('inSleepHrs').value = source && source.sleepHrs ? source.sleepHrs : (source ? '' : '7.5');
     document.getElementById('inRhr').value = source && source.rhr ? source.rhr : '';
+    document.getElementById('inSteps').value = source && source.steps ? source.steps : '';
+    document.getElementById('inActiveKcal').value = source && source.activeKcal ? source.activeKcal : '';
     document.getElementById('inReflux').value = String((source && source.reflux) || 1);
     const eng = (source && source.energy) || 6;
     document.getElementById('inEnergy').value = String(eng);
@@ -956,9 +1155,15 @@
     });
 
     const tot = calcAllDayMacros(draft);
-    document.getElementById('kpiKcal').textContent = tot.kcal.toLocaleString() + ' kcal';
-    document.getElementById('kpiMacroSub').textContent = `${tot.p}g P • ${tot.f}g F • ${tot.c}g C • ${tot.fib}g Fib`;
-    const kcalPct = (tot.kcal / (targets.kcalTarget || 2800)) * 100;
+    const eng = calcDailyEnergy(draft);
+    const net = tot.kcal - eng.totalBurn;
+    const netSign = net >= 0 ? '+' : '';
+    document.getElementById('kpiKcal').textContent = `${tot.kcal.toLocaleString()} / ${eng.totalBurn.toLocaleString()} kcal`;
+    document.getElementById('kpiMacroSub').textContent = `Net ${netSign}${net} • ${tot.p}g P • ${tot.f}g F • ${tot.c}g C`;
+    document.getElementById('dailyBurnSummary').innerHTML =
+      `Est. Burned: <strong>${eng.totalBurn.toLocaleString()} kcal</strong> (${esc(eng.sourceLabel)}) &bull; ` +
+      `Net: <strong class="${net >= 0 ? 'net-pos' : 'net-neg'}">${netSign}${net} kcal</strong>`;
+    const kcalPct = (tot.kcal / Math.max(1500, eng.totalBurn + 250)) * 100;
 
     const wL = draft.waterL || 0;
     const goalL = targets.waterL || 2.8;
@@ -1004,12 +1209,22 @@
     const sleepDays = realLogs.filter((l) => l.activities && l.activities.wakeOnTime && l.activities.wakeOnTime.done).length;
     const wkWo = state.workouts.filter((w) => !w.isBaseline && w.date >= wkStart && w.date <= wkEnd).length;
     document.getElementById('kpiWeekSpend').textContent = '$' + wkSpend.toFixed(2);
-    document.getElementById('kpiConsistency').textContent = `${sleepDays}/7 sleep • ${wkWo}/5 gym`;
+    const coach = calcCoachScorecard();
+    document.getElementById('kpiConsistency').textContent = `Coach: ${coach.grade} (${coach.score}/100) • ${wkWo}/5 gym`;
+
+    // Populate Coach Scorecard Card in Charts Tab
+    const badgeEl = document.getElementById('coachGradeBadge');
+    badgeEl.className = 'grade-badge ' + coach.badgeCls;
+    document.getElementById('coachGradeLetter').textContent = coach.grade;
+    document.getElementById('coachScoreNum').textContent = `${coach.score}/100`;
+    document.getElementById('coachVerdictSub').textContent = coach.verdict;
+    document.getElementById('coachGreatList').innerHTML = coach.great.map((x) => `<li>${esc(x)}</li>`).join('');
+    document.getElementById('coachImproveList').innerHTML = coach.improve.map((x) => `<li>${esc(x)}</li>`).join('');
 
     // Smart Insights Strip
     const { chips, details } = computeInsights();
     const strip = document.getElementById('smartInsights');
-    strip.innerHTML = chips.map((c) => `<span class="insight-chip">${esc(c)}</span>`).join('');
+    strip.innerHTML = [`Score ${coach.grade} (${coach.score}/100)`, ...chips].map((c) => `<span class="insight-chip">${esc(c)}</span>`).join('');
     strip.classList.remove('hidden');
 
     const patEl = document.getElementById('patternCard');
@@ -1480,7 +1695,48 @@
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:290px;height:auto;">${svg}</svg>`;
   }
 
+  function renderEnergyChartAndLedger() {
+    const logs = [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date));
+    const recent = logs.slice(-14);
+    const inPts = recent.map((l) => ({ label: l.date.slice(5), y: calcAllDayMacros(l).kcal }));
+    const burnPts = recent.map((l) => ({ label: l.date.slice(5), y: calcDailyEnergy(l).totalBurn }));
+    drawLineSVG('chartCalories', [
+      { name: 'Calories In', color: 'var(--accent)', points: inPts },
+      { name: 'Calories Burned', color: 'var(--amber)', points: burnPts }
+    ], '', 0, null);
+
+    const adaptive = calcAdaptiveRealBurn();
+    document.getElementById('adaptiveBurnBadge').textContent = adaptive
+      ? `BMR + Walks + Gym + Cardio • Empirical 14d Real Burn from Scale Weight: ~${adaptive.toLocaleString()} kcal/day`
+      : 'BMR + Walks + Gym + Cardio (log 7+ weighed days to unlock Empirical Real-World TDEE)';
+
+    const tbody = document.getElementById('energyLedgerBody');
+    const newestFirst = [...logs].reverse();
+    if (!newestFirst.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">No daily logs yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = newestFirst.map((l) => {
+      const m = calcAllDayMacros(l);
+      const e = calcDailyEnergy(l);
+      const net = m.kcal - e.totalBurn;
+      const netTxt = `${net >= 0 ? '+' : ''}${net}`;
+      return (
+        `<tr>` +
+          `<td>${esc(l.date)}</td>` +
+          `<td>${m.kcal.toLocaleString()}</td>` +
+          `<td><strong>${e.totalBurn.toLocaleString()}</strong></td>` +
+          `<td class="muted">${esc(e.sourceLabel)}</td>` +
+          `<td class="${net >= 0 ? 'net-pos' : 'net-neg'}">${netTxt}</td>` +
+          `<td>${m.p}g</td>` +
+          `<td>${l.weight ? Number(l.weight).toFixed(1) + ' kg' : '-'}</td>` +
+        `</tr>`
+      );
+    }).join('');
+  }
+
   function renderCharts() {
+    renderEnergyChartAndLedger();
     renderConsistencyHeatmap();
     renderWeightTrendChart();
 
@@ -1658,7 +1914,7 @@
     loadDayIntoForm(el.value);
   });
 
-  ['inWeight', 'inWaist', 'inSleepHrs', 'inRhr', 'inReflux', 'inPulseTime', 'inSoloTime', 'inDayNote'].forEach((id) => {
+  ['inWeight', 'inWaist', 'inSleepHrs', 'inRhr', 'inSteps', 'inActiveKcal', 'inReflux', 'inPulseTime', 'inSoloTime', 'inDayNote'].forEach((id) => {
     document.getElementById(id).addEventListener('change', onDailyFieldTouched);
   });
   document.getElementById('inEnergy').addEventListener('input', (e) => {
@@ -1896,19 +2152,24 @@
     showToast('Expenses CSV exported');
   });
 
-  document.getElementById('btnExportDailyCsv').addEventListener('click', () => {
-    const headers = ['date', 'weight_kg', 'waist_in', 'sleep_hrs', 'rhr_bpm', 'water_L', 'kcal', 'protein_g', 'fat_g', 'carbs_g', 'fiber_g', 'energy', 'reflux', 'note'];
+  function exportEnergyCsvFile(prefix) {
+    const headers = ['date', 'weight_kg', 'waist_in', 'sleep_hrs', 'rhr_bpm', 'steps', 'water_L', 'kcal_in', 'kcal_burned', 'base_burn', 'walk_burn', 'gym_burn', 'net_kcal', 'protein_g', 'fat_g', 'carbs_g', 'fiber_g', 'energy', 'reflux', 'note'];
     const lines = [headers.join(',')];
     [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date)).forEach((l) => {
       const m = calcAllDayMacros(l);
+      const e = calcDailyEnergy(l);
       lines.push([
-        l.date, l.weight || '', l.waist || '', l.sleepHrs || '', l.rhr || '',
-        l.waterL != null ? l.waterL : '', m.kcal, m.p, m.f, m.c, m.fib, l.energy || '', l.reflux || '', l.note || ''
+        l.date, l.weight || '', l.waist || '', l.sleepHrs || '', l.rhr || '', l.steps || '',
+        l.waterL != null ? l.waterL : '', m.kcal, e.totalBurn, e.baseBurn, e.walkBurn, e.gymBurn,
+        m.kcal - e.totalBurn, m.p, m.f, m.c, m.fib, l.energy || '', l.reflux || '', l.note || ''
       ].map(csvCell).join(','));
     });
-    downloadFile(`daily_logs_${todayISO()}.csv`, 'text/csv;charset=utf-8', lines.join('\n'));
-    showToast('Daily logs CSV exported');
-  });
+    downloadFile(`${prefix}_${todayISO()}.csv`, 'text/csv;charset=utf-8', lines.join('\n'));
+    showToast('Daily energy & logs CSV exported');
+  }
+
+  document.getElementById('btnExportDailyCsv').addEventListener('click', () => exportEnergyCsvFile('daily_logs'));
+  document.getElementById('btnExportEnergyCsv').addEventListener('click', () => exportEnergyCsvFile('energy_balance'));
 
   // Summary Copy & JSON Backup
   document.getElementById('btnCopySummary').addEventListener('click', () => {
@@ -1917,6 +2178,11 @@
     const avgW = weights.length ? (weights.reduce((a, b) => a + b, 0) / weights.length).toFixed(2) : 'N/A';
     const waters = recent.map((d) => d.waterL).filter((v) => v != null);
     const avgWater = waters.length ? (waters.reduce((a, b) => a + b, 0) / waters.length).toFixed(2) : 'N/A';
+    const inArr = recent.map((d) => calcAllDayMacros(d).kcal).filter((k) => k > 0);
+    const burnArr = recent.map((d) => calcDailyEnergy(d).totalBurn);
+    const avgIn = inArr.length ? Math.round(inArr.reduce((a, b) => a + b, 0) / inArr.length) : 'N/A';
+    const avgBurn = burnArr.length ? Math.round(burnArr.reduce((a, b) => a + b, 0) / burnArr.length) : 'N/A';
+    const coach = calcCoachScorecard();
     const sleepOn = recent.filter((d) => d.activities && d.activities.wakeOnTime && d.activities.wakeOnTime.done).length;
     const wkStart = getMondayISO(todayISO());
     const wkSum = state.expenses.filter((e) => e.date >= wkStart).reduce((a, b) => a + (Number(b.price) || 0), 0);
@@ -1927,8 +2193,9 @@
     const recentWo = [...state.workouts].filter((w) => !w.isBaseline).slice(-5);
 
     const summary = [
-      `Weekly Check-In (${todayISO()})`,
+      `Weekly Check-In (${todayISO()}) • Coach Score: ${coach.grade} (${coach.score}/100)`,
       `• Days Logged: ${recent.length}/7 | Avg Weight: ${avgW} kg${rateTxt} | Avg Water: ${avgWater} L`,
+      `• Avg Energy Balance: ${avgIn} kcal In vs ${avgBurn} kcal Burned`,
       `• Sleep On-Schedule: ${sleepOn}/7 | ${pmName}: ${pulseCount}/${recent.length}`,
       `• This Week Food Spend: $${wkSum.toFixed(2)}`,
       `• Workouts Logged: ${recentWo.length}`,
