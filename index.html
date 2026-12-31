@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#152c4e" />
+  <meta name="theme-color" content="#16335b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="H27" />
@@ -17,7 +17,7 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <!-- AUTH / UNLOCK GATE (Zero personal data lives in this public shell) -->
+  <!-- AUTH / UNLOCK GATE (Zero personal/medical info stored in this public app shell) -->
   <main id="authScreen" class="auth-wrap">
     <form id="authForm" class="card auth-card">
       <div class="auth-logo">
@@ -45,7 +45,7 @@
 
       <label class="row-wrap muted" style="cursor:pointer;">
         <input id="inRemember" type="checkbox" checked />
-        <span>Stay signed in on this device (also save in iCloud Keychain for Face ID)</span>
+        <span>Stay signed in on this device (save in iCloud Keychain for Face ID)</span>
       </label>
 
       <button id="btnUnlock" type="submit" class="btn-primary btn-full">Unlock &amp; Load Private Data</button>
@@ -54,10 +54,10 @@
         <summary style="font-size:12px;font-weight:600;cursor:pointer;">How to create a 1-repo token (30 seconds)</summary>
         <ol class="muted" style="padding-left:18px;margin:8px 0 0 0;line-height:1.55;">
           <li>Open GitHub &rarr; <strong>Settings &rarr; Developer settings &rarr; Personal access tokens &rarr; Fine-grained tokens</strong>.</li>
-          <li>Click <strong>Generate new token</strong> &rarr; set Expiration (e.g. 1 year).</li>
-          <li>Under <strong>Repository access</strong>, pick <strong>Only select repositories</strong> &rarr; choose <code>health-2027-data</code>.</li>
-          <li>Under <strong>Permissions &rarr; Repository permissions &rarr; Contents</strong>, select <strong>Read and write</strong>.</li>
-          <li>Copy the token once and paste it above (Safari will offer to save it to iCloud Keychain for Face ID on both iPhone and MacBook).</li>
+          <li>Click <strong>Generate new token</strong> &rarr; set Expiration.</li>
+          <li>Under <strong>Repository access</strong>, select <strong>Only select repositories</strong> &rarr; choose <code>health-2027-data</code>.</li>
+          <li>Expand <strong>Repository permissions</strong> &rarr; set <strong>Contents</strong> to <strong>Read and write</strong>.</li>
+          <li>Generate, copy once, and paste above.</li>
         </ol>
       </details>
     </form>
@@ -66,13 +66,14 @@
   <!-- MAIN APP -->
   <div id="appRoot" class="app-shell hidden">
 
-    <!-- Header -->
+    <!-- Top Bar -->
     <header class="card topbar">
       <div style="min-width:0;">
         <div class="title-row">
           <h1 id="hdrTitle">Daily Tracker</h1>
           <span id="phaseBadge" class="pill">Active</span>
           <span id="syncBadge" class="pill-outline"><span id="syncDot" class="dot"></span><span id="syncText">Synced</span></span>
+          <button id="btnQueueSync" type="button" class="btn-sm pill-warn hidden">Flush Queue (0)</button>
         </div>
         <div id="hdrSub" class="muted" style="margin-top:4px;">Loading profile...</div>
       </div>
@@ -91,46 +92,35 @@
       <textarea id="copyFallbackText" rows="5" readonly></textarea>
     </div>
 
-    <!-- Top KPI Progress Rings -->
-    <section class="kpi-grid">
-      <div class="card kpi-card">
-        <div class="kpi-info">
-          <div class="muted" id="kpiWeightLbl">Weight Target</div>
-          <div class="kpi-val tabular" id="kpiWeight">-- kg</div>
-          <div class="kpi-sub tabular" id="kpiWaist">-- waist</div>
+    <!-- Apple Health Concentric Hero + Smart Insights -->
+    <section class="card" id="heroCard">
+      <div class="hero-grid">
+        <div class="hero-rings-wrap">
+          <div id="heroRings"></div>
+          <div id="heroRingLegend" class="ring-legend"></div>
         </div>
-        <div id="ringWeight"></div>
-      </div>
-
-      <div class="card kpi-card">
-        <div class="kpi-info">
-          <div class="muted">Today's Macros</div>
-          <div class="kpi-val tabular" id="kpiKcal">0 kcal</div>
-          <div class="kpi-sub tabular" id="kpiMacroSub">0g P &bull; 0g F &bull; 0g C</div>
+        <div class="hero-metrics">
+          <div class="metric-box">
+            <div class="muted" id="kpiWeightLbl">Weight &amp; 7d Trend</div>
+            <div class="metric-val tabular" id="kpiWeight">-- kg</div>
+            <div class="kpi-sub tabular" id="kpiTrendSub">Trend: -- kg/wk</div>
+          </div>
+          <div class="metric-box">
+            <div class="muted">Today's Nutrition</div>
+            <div class="metric-val tabular" id="kpiKcal">0 kcal</div>
+            <div class="kpi-sub tabular" id="kpiMacroSub">0g P &bull; 0g F &bull; 0g C</div>
+          </div>
+          <div class="metric-box">
+            <div class="muted">Weekly Spend &amp; Rhythm</div>
+            <div class="metric-val tabular" id="kpiWeekSpend">$0.00</div>
+            <div class="kpi-sub tabular" id="kpiConsistency">0/7 sleep &bull; 0 gym</div>
+          </div>
         </div>
-        <div id="ringKcal"></div>
       </div>
-
-      <div class="card kpi-card">
-        <div class="kpi-info">
-          <div class="muted">Water Today</div>
-          <div class="kpi-val tabular" id="kpiWater">0.00 L</div>
-          <div class="kpi-sub tabular" id="kpiWaterSub">Target 2.8 L</div>
-        </div>
-        <div id="ringWater"></div>
-      </div>
-
-      <div class="card kpi-card">
-        <div class="kpi-info">
-          <div class="muted">Weekly Food &amp; Rhythm</div>
-          <div class="kpi-val tabular" id="kpiWeekSpend">$0.00</div>
-          <div class="kpi-sub tabular" id="kpiConsistency">0/7 sleep &bull; 0 workouts</div>
-        </div>
-        <div id="ringConsistency"></div>
-      </div>
+      <div id="smartInsights" class="insight-strip hidden"></div>
     </section>
 
-    <!-- Navigation Tabs (Top on MacBook, Bottom Dock on iPhone) -->
+    <!-- Navigation Tabs -->
     <nav class="nav-tabs" aria-label="Primary Navigation">
       <button type="button" data-tab="daily" class="nav-btn active">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4"/></svg>
@@ -156,7 +146,6 @@
 
     <!-- TAB 1: DAILY CHECK-IN -->
     <section id="tab-daily" class="stack">
-      <!-- Date & Quick Water Controls -->
       <div class="card row-between">
         <div class="row-wrap">
           <button type="button" id="btnDayPrev" class="btn-sm">&larr;</button>
@@ -164,16 +153,24 @@
           <button type="button" id="btnDayNext" class="btn-sm">&rarr;</button>
           <button type="button" id="btnDayToday" class="btn-sm">Today</button>
         </div>
-        <button id="btnSaveDayTop" type="button" class="btn-primary">Save &amp; Sync Day</button>
+        <div class="row-wrap">
+          <span id="unsavedBadge" class="pill-outline pill-warn hidden">Unsaved draft</span>
+          <button id="btnSaveDayTop" type="button" class="btn-primary">Save &amp; Sync Day</button>
+        </div>
       </div>
 
-      <div class="card water-bar">
-        <div style="flex:1;min-width:210px;">
-          <div class="row-between">
-            <strong>Daily Water (Liters)</strong>
-            <span id="lblWaterBar" class="tabular" style="font-weight:700;color:var(--accent);">0.00 / 2.80 L</span>
+      <!-- WaterLlama-style Wave Hydration Card -->
+      <div class="card water-hero">
+        <div class="water-bottle-wrap">
+          <div id="waterBottleSvg"></div>
+          <div style="flex:1;min-width:160px;">
+            <div class="row-between">
+              <strong>Hydration (Liters)</strong>
+              <span id="lblWaterBar" class="tabular" style="font-weight:700;color:var(--accent);">0.00 / 2.80 L</span>
+            </div>
+            <div class="water-track"><div id="waterBarFill" class="water-fill" style="width:0%"></div></div>
+            <div class="muted" style="margin-top:4px;">Kitchen taps auto-sync within 1s</div>
           </div>
-          <div class="water-track"><div id="waterBarFill" class="water-fill" style="width:0%"></div></div>
         </div>
         <div class="row-wrap">
           <button type="button" class="btn-sm water-add" data-delta="-0.25">-0.25L</button>
@@ -185,8 +182,17 @@
       </div>
 
       <div class="grid-2-1">
-        <!-- Meal Breakdown Cards -->
-        <div id="mealCardsContainer" class="stack"></div>
+        <!-- Collapsible Granular Meals -->
+        <div class="stack">
+          <div class="row-between" style="padding:0 4px;">
+            <h2>Daily Meals &amp; Item Breakdown</h2>
+            <div class="row-wrap">
+              <button type="button" id="btnExpandMeals" class="btn-sm">Expand All</button>
+              <button type="button" id="btnCollapseMeals" class="btn-sm">Compact All</button>
+            </div>
+          </div>
+          <div id="mealCardsContainer" class="stack-sm"></div>
+        </div>
 
         <!-- Right Sidebar: Biometrics, Discreet Markers, Activities -->
         <div class="stack">
@@ -233,7 +239,7 @@
             </div>
           </div>
 
-          <!-- Discreet Private Markers (Labels loaded from private config.json) -->
+          <!-- Discreet Private Markers -->
           <div class="card stack-sm" id="privateMarkersCard">
             <div class="section-head">
               <h2 id="lblMarkersTitle">Personal Check</h2>
@@ -255,7 +261,7 @@
             </div>
           </div>
 
-          <!-- Daily Activities with Individual Timestamps -->
+          <!-- Activities w/ Individual Timestamps -->
           <div class="card stack-sm">
             <div class="section-head">
               <h2>Activities &amp; Timings</h2>
@@ -272,8 +278,29 @@
       </div>
     </section>
 
-    <!-- TAB 2: WORKOUT LOGGER -->
+    <!-- TAB 2: HEVY-STYLE WORKOUT LOGGER -->
     <section id="tab-gym" class="hidden stack">
+      <!-- Sticky Floating Rest Timer & Session Volume Bar -->
+      <div class="sticky-timer">
+        <div>
+          <div style="font-weight:700;font-size:12.5px;" id="woSessionStats">0/0 sets &bull; 0 lb volume</div>
+          <div class="muted">Tap set &#10003; to auto-start rest countdown</div>
+        </div>
+        <div class="row-wrap">
+          <select id="autoRestSec" class="btn-sm" title="Auto-start timer duration">
+            <option value="60">Auto 60s</option>
+            <option value="90" selected>Auto 90s</option>
+            <option value="120">Auto 2m</option>
+            <option value="0">Manual</option>
+          </select>
+          <span id="timerDisplay" class="timer-clock">00:00</span>
+          <button type="button" data-sec="60" class="btn-sm timer-btn">60s</button>
+          <button type="button" data-sec="90" class="btn-sm timer-btn">90s</button>
+          <button type="button" data-sec="120" class="btn-sm timer-btn">2m</button>
+          <button type="button" id="timerStop" class="btn-sm">Stop</button>
+        </div>
+      </div>
+
       <div class="card stack">
         <div class="section-head">
           <div class="row-wrap">
@@ -295,15 +322,7 @@
             <input id="woDate" type="date" />
             <input id="woTime" type="time" value="06:30" class="time-mini" title="Session Start Time" />
           </div>
-
-          <div class="timer-pill">
-            <span class="muted">Rest:</span>
-            <span id="timerDisplay" class="timer-clock">00:00</span>
-            <button type="button" data-sec="60" class="btn-sm timer-btn">60s</button>
-            <button type="button" data-sec="90" class="btn-sm timer-btn">90s</button>
-            <button type="button" data-sec="120" class="btn-sm timer-btn">2m</button>
-            <button type="button" id="timerStop" class="btn-sm">Stop</button>
-          </div>
+          <button id="btnSaveWorkoutTop" type="button" class="btn-primary">Save &amp; Sync Workout</button>
         </div>
 
         <div class="subcard row-wrap">
@@ -318,7 +337,7 @@
         <div id="woExercises" class="stack-sm"></div>
 
         <div class="row-between" style="border-top:1px solid var(--border-subtle);padding-top:10px;">
-          <span class="muted">Last logged sets auto-fill for Double Progression.</span>
+          <span class="muted">PR badges trigger automatically when beating prior best e1RM/weight.</span>
           <button id="btnSaveWorkout" type="button" class="btn-primary">Save &amp; Sync Workout</button>
         </div>
       </div>
@@ -326,16 +345,18 @@
 
     <!-- TAB 3: BUDGET & EXPENSES -->
     <section id="tab-budget" class="hidden stack">
-      <!-- Period Filter + 4 Bucket Cards -->
       <div class="card row-between">
         <div>
           <h2>Grocery, Shared Order &amp; Dine-Out Tracker</h2>
-          <div class="muted">Track your personal share only across weekly groceries, monthly Costco/Amazon orders, and dine-out reactions.</div>
+          <div class="muted">Personal share across weekly groceries, monthly Costco/Amazon orders, and dine-out triggers.</div>
         </div>
-        <label class="row-wrap">
-          <span class="muted">Month:</span>
-          <input id="budgetMonth" type="month" />
-        </label>
+        <div class="row-wrap">
+          <label class="row-wrap">
+            <span class="muted">Month:</span>
+            <input id="budgetMonth" type="month" />
+          </label>
+          <button type="button" id="btnExportExpensesCsv" class="btn-sm">Export CSV</button>
+        </div>
       </div>
 
       <section class="kpi-grid">
@@ -343,7 +364,7 @@
           <div class="muted">This Week: Breakfast + Snack</div>
           <div id="budWkBrk" class="kpi-val tabular">$0.00</div>
           <div class="water-track"><div id="budWkBrkBar" class="water-fill" style="width:0%"></div></div>
-          <div id="budWkBrkSub" class="kpi-sub tabular">Target $20.00 / wk</div>
+          <div id="budWkBrkSub" class="kpi-sub tabular">Target $20/wk</div>
         </div>
         <div class="card stack-sm">
           <div class="muted">This Week: Lunch + Dinner Share</div>
@@ -363,7 +384,6 @@
       </section>
 
       <div class="grid-2">
-        <!-- Add Expense Form -->
         <form id="expenseForm" class="card stack">
           <div class="section-head">
             <h2>Log Food / Grocery Share</h2>
@@ -395,28 +415,26 @@
 
           <label class="field">
             <span>Item / Order / Meal Description</span>
-            <input id="expItem" type="text" placeholder="e.g., Eggs, oats, yogurt OR Pizza slice" required />
+            <input id="expItem" type="text" placeholder="e.g., Eggs, oats, yogurt OR Pizza" required />
           </label>
 
-          <!-- Dine-out Feeling Section -->
           <div id="dineOutFields" class="subcard stack-sm hidden">
             <strong style="font-size:12px;">How did you feel after dining out?</strong>
             <div id="dineReactionPills" class="seg-group"></div>
             <label class="field">
               <span>Post-meal timing &amp; feeling notes</span>
-              <input id="expFeelingNote" type="text" placeholder="e.g., Bloated 1 hr later, heavy cheese triggered reflux..." />
+              <input id="expFeelingNote" type="text" placeholder="e.g., Bloated 1 hr later..." />
             </label>
           </div>
 
           <label class="field" id="expGeneralNoteWrap">
             <span>Optional Note</span>
-            <input id="expNote" type="text" placeholder="e.g., Split 1/3 Costco bill with roommates" />
+            <input id="expNote" type="text" placeholder="e.g., Monthly bulk share" />
           </label>
 
           <button id="btnAddExpense" type="submit" class="btn-primary btn-full">Save &amp; Sync Expense</button>
         </form>
 
-        <!-- Monthly Summary & History -->
         <div class="stack">
           <div class="card stack-sm">
             <div class="section-head">
@@ -438,12 +456,23 @@
       </div>
     </section>
 
-    <!-- TAB 4: PROGRESS CHARTS -->
+    <!-- TAB 4: PROGRESS CHARTS & HEATMAP -->
     <section id="tab-charts" class="hidden stack">
+      <div class="card stack-sm">
+        <div class="row-between">
+          <div>
+            <h3>12-Week Consistency Heatmap</h3>
+            <div class="muted">Darker teal = Gym + solid daily habits/nutrition</div>
+          </div>
+          <span id="heatmapDetail" class="tag neutral">Tap any square for day info</span>
+        </div>
+        <div id="heatmapContainer" class="chart-wrap"></div>
+      </div>
+
       <div class="grid-2">
         <div class="card stack-sm">
           <div class="row-between">
-            <h3>Bodyweight Trajectory</h3>
+            <h3>Weight &amp; 7-Day Rolling Trend</h3>
             <span class="muted" id="chartWeightGoal">Pace target</span>
           </div>
           <div id="chartWeight" class="chart-wrap"></div>
@@ -475,6 +504,14 @@
           <div id="chartLift" class="chart-wrap"></div>
         </div>
       </div>
+
+      <div class="card stack-sm">
+        <div class="section-head">
+          <h3>Pattern &amp; Trigger Insights</h3>
+          <span class="muted">Computed live from your logs</span>
+        </div>
+        <div id="patternCard" class="stack-sm"></div>
+      </div>
     </section>
 
     <!-- TAB 5: HEALTH CHECKLIST & SYNC -->
@@ -489,11 +526,12 @@
       <div class="stack">
         <div class="card stack-sm">
           <div class="section-head">
-            <h2>Weekly Digest &amp; Backups</h2>
+            <h2>Weekly Digest, Backups &amp; Exports</h2>
           </div>
           <div class="row-wrap">
             <button id="btnCopySummary" type="button" class="btn-primary">Copy Weekly Summary</button>
-            <button id="btnExportJson" type="button">Export JSON Backup</button>
+            <button id="btnExportDailyCsv" type="button">Export Daily CSV</button>
+            <button id="btnExportJson" type="button">Export JSON</button>
             <label class="btn-like">
               Import JSON
               <input id="fileImport" type="file" accept=".json" class="hidden" />
