@@ -20,6 +20,11 @@
   let selectedReaction = '';
   let toastTimer = null;
   const expandedMeals = new Set();
+  const MICRO_KEYS = ['ca', 'fe', 'mg', 'zn', 'k', 'na', 'vitA', 'vitC', 'vitD', 'vitE', 'vitK', 'b12'];
+  let activeCustomMeals = {};
+  let foodModalMealId = null;
+  let foodSearchPool = [];
+  let selectedFoodDef = null;
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
@@ -262,6 +267,30 @@
     }
   }
 
+  async function commitConfig(mutatorFn, commitMsg) {
+    setSyncStatus('syncing', 'Saving menu...');
+    mutatorFn(config);
+    saveLocalCaches();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const latest = await ghFetchFile('config.json');
+        const freshCfg = latest.data || {};
+        mutatorFn(freshCfg);
+        await ghWriteFile('config.json', freshCfg, latest.sha, commitMsg);
+        config = freshCfg;
+        saveLocalCaches();
+        setSyncStatus(pendingOps.length ? 'err' : 'ok', pendingOps.length ? `Queued (${pendingOps.length})` : 'Synced • Private GitHub');
+        return true;
+      } catch (err) {
+        if ((err.status === 409 || err.status === 422) && attempt === 0) continue;
+        setSyncStatus('err', 'Menu save error');
+        showToast('Could not update Pantry/Config on GitHub: ' + err.message, true);
+        return false;
+      }
+    }
+    return false;
+  }
+
   async function queueAndSyncOp(kind, payload, msg) {
     const op = { kind, payload, msg, ts: Date.now() };
     applyOpToState(state, op);
@@ -450,9 +479,24 @@
 
   /* ---------------- Nutrition, Drafts & Insights Math ---------------- */
 
+  function emptyMicros() {
+    const out = {};
+    MICRO_KEYS.forEach((k) => { out[k] = 0; });
+    return out;
+  }
+
+  function addMicros(target, src) {
+    if (!src) return;
+    MICRO_KEYS.forEach((k) => {
+      target[k] = (target[k] || 0) + (Number(src[k]) || 0);
+    });
+  }
+
   function calcMealMacros(mealDef, mealEntry) {
     const checked = new Set((mealEntry && Array.isArray(mealEntry.items)) ? mealEntry.items : []);
+    const customItems = (mealEntry && Array.isArray(mealEntry.customItems)) ? mealEntry.customItems : [];
     let kcal = 0, p = 0, f = 0, c = 0, fib = 0;
+    const micros = emptyMicros();
 
     let hasOilTrigger = true;
     if (Array.isArray(mealDef.oilTriggerIds) && mealDef.oilTriggerIds.length) {
@@ -460,6 +504,7 @@
       if (hasOilTrigger && mealDef.baseOil) {
         kcal += Number(mealDef.baseOil.kcal) || 0;
         f += Number(mealDef.baseOil.f) || 0;
+        addMicros(micros, mealDef.baseOil.micros);
       }
     }
 
@@ -471,7 +516,19 @@
       f += Number(it.f) || 0;
       c += Number(it.c) || 0;
       fib += Number(it.fib) || 0;
+      addMicros(micros, it.micros);
     });
+
+    customItems.forEach((ci) => {
+      kcal += Number(ci.kcal) || 0;
+      p += Number(ci.p) || 0;
+      f += Number(ci.f) || 0;
+      c += Number(ci.c) || 0;
+      fib += Number(ci.fib) || 0;
+      addMicros(micros, ci.micros);
+    });
+
+    MICRO_KEYS.forEach((k) => { micros[k] = Math.max(0, micros[k]); });
 
     return {
       kcal: Math.max(0, Math.round(kcal)),
@@ -479,18 +536,21 @@
       f: Math.max(0, Math.round(f)),
       c: Math.max(0, Math.round(c)),
       fib: Math.max(0, Math.round(fib)),
-      checkedCount: checked.size
+      micros,
+      checkedCount: checked.size + customItems.length
     };
   }
 
   function calcAllDayMacros(dayEntry) {
     let kcal = 0, p = 0, f = 0, c = 0, fib = 0;
+    const micros = emptyMicros();
     const mealsMap = (dayEntry && dayEntry.meals) ? dayEntry.meals : {};
     (config.meals || []).forEach((m) => {
       const sub = calcMealMacros(m, mealsMap[m.id]);
       kcal += sub.kcal; p += sub.p; f += sub.f; c += sub.c; fib += sub.fib;
+      addMicros(micros, sub.micros);
     });
-    return { kcal, p, f, c, fib };
+    return { kcal, p, f, c, fib, micros };
   }
 
   function latestKnownWeight() {
@@ -791,7 +851,11 @@
         const cb = document.getElementById('mealItem_' + m.id + '_' + it.id);
         if (cb && cb.checked) checked.push(it.id);
       });
-      const rec = { time: timeEl ? timeEl.value : (m.defaultTime || ''), items: checked };
+      const rec = {
+        time: timeEl ? timeEl.value : (m.defaultTime || ''),
+        items: checked,
+        customItems: Array.isArray(activeCustomMeals[m.id]) ? activeCustomMeals[m.id] : []
+      };
       if (m.hasDishSelect) {
         const dishEl = document.getElementById('mealDish_' + m.id);
         rec.dish = dishEl ? dishEl.value : '';
@@ -965,7 +1029,10 @@
             `<span class="chevron">&#9660;</span>` +
           `</div>` +
         `</div>` +
-        `<div class="meal-body">${presetsHtml}${extraSelectHtml}<div class="stack-sm">${itemsHtml}</div></div>`;
+        `<div class="meal-body">${presetsHtml}${extraSelectHtml}<div class="stack-sm">${itemsHtml}</div>` +
+        `<div id="mealCustomList_${esc(m.id)}" class="stack-sm"></div>` +
+        `<div><button type="button" class="chip-btn meal-add-food" data-meal="${esc(m.id)}">+ Add Extra Food &amp; Quantity</button></div>` +
+        `</div>`;
 
       const header = card.querySelector('.meal-header');
       const timeInput = card.querySelector(`#mealTime_${m.id}`);
@@ -1002,6 +1069,10 @@
       });
     });
 
+    mealContainer.querySelectorAll('.meal-add-food').forEach((btn) => {
+      btn.addEventListener('click', () => openFoodModal(btn.dataset.meal));
+    });
+
     mealContainer.querySelectorAll('.meal-clear').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mealId = btn.dataset.meal;
@@ -1013,6 +1084,10 @@
         });
         onDailyFieldTouched();
       });
+    });
+
+    mealContainer.querySelectorAll('.meal-add-food').forEach((btn) => {
+      btn.addEventListener('click', () => openFoodModal(btn.dataset.meal));
     });
 
     // Activities Checklist
@@ -1070,6 +1145,13 @@
     });
     document.getElementById('chartLiftSelect').innerHTML = [...liftNames]
       .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+
+    // Pantry badge & key indicator
+    const pantry = Array.isArray(config.foodDb) ? config.foodDb : [];
+    const pBadge = document.getElementById('pantryCountBadge');
+    if (pBadge) pBadge.textContent = `${pantry.length} pantry foods`;
+    const keyInp = document.getElementById('inUsdaKey');
+    if (keyInp && config.usdaApiKey) keyInp.placeholder = 'USDA key saved (enter new to replace)';
   }
 
   function onDailyFieldTouched() {
@@ -1108,6 +1190,7 @@
     document.querySelectorAll('#soloPills .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === sCount));
 
     const mealsData = (source && source.meals) || {};
+    activeCustomMeals = {};
     (config.meals || []).forEach((m) => {
       const mData = mealsData[m.id] || {};
       const tEl = document.getElementById('mealTime_' + m.id);
@@ -1117,6 +1200,8 @@
         const cb = document.getElementById(`mealItem_${m.id}_${it.id}`);
         if (cb) cb.checked = setItems.has(it.id);
       });
+      activeCustomMeals[m.id] = Array.isArray(mData.customItems) ? JSON.parse(JSON.stringify(mData.customItems)) : [];
+      renderMealCustomList(m.id);
       if (m.hasDishSelect) {
         const dEl = document.getElementById('mealDish_' + m.id);
         if (dEl) dEl.value = mData.dish || '';
@@ -1177,6 +1262,232 @@
     const habitPct = actsList.length ? (doneActs / actsList.length) * 100 : 0;
 
     renderConcentricRings(kcalPct, waterPct, habitPct);
+    const metCount = renderMicroGrid('dailyMicroGrid', tot.micros);
+    const totalRdas = (config.microRdas || []).length || 12;
+    const sumTag = document.getElementById('microSummaryTag');
+    if (sumTag) {
+      sumTag.textContent = `${metCount}/${totalRdas} >=75% RDA`;
+      sumTag.className = 'tag ' + (metCount >= 9 ? '' : (metCount >= 5 ? 'warn' : 'neutral'));
+    }
+  }
+
+  function renderMicroGrid(containerId, micros) {
+    const el = document.getElementById(containerId);
+    if (!el) return 0;
+    const rdas = config.microRdas || [
+      { id: 'ca', label: 'Calcium', unit: 'mg', target: 1000, ul: 2500 },
+      { id: 'mg', label: 'Magnesium', unit: 'mg', target: 420, ul: null },
+      { id: 'zn', label: 'Zinc', unit: 'mg', target: 11, ul: 40 },
+      { id: 'fe', label: 'Iron', unit: 'mg', target: 8, ul: 45 },
+      { id: 'k', label: 'Potassium', unit: 'mg', target: 3400, ul: null },
+      { id: 'na', label: 'Sodium', unit: 'mg', target: 1500, ul: 2300, isCap: true },
+      { id: 'vitA', label: 'Vitamin A', unit: 'mcg', target: 900, ul: 3000 },
+      { id: 'vitC', label: 'Vitamin C', unit: 'mg', target: 90, ul: 2000 },
+      { id: 'vitD', label: 'Vitamin D', unit: 'IU', target: 600, ul: 4000 },
+      { id: 'vitE', label: 'Vitamin E', unit: 'mg', target: 15, ul: 1000 },
+      { id: 'vitK', label: 'Vitamin K', unit: 'mcg', target: 120, ul: null },
+      { id: 'b12', label: 'Vitamin B12', unit: 'mcg', target: 2.4, ul: null }
+    ];
+    let metCount = 0;
+    el.innerHTML = rdas.map((r) => {
+      const val = Number((micros && micros[r.id]) || 0);
+      const pct = Math.round((val / (r.target || 1)) * 100);
+      const dispVal = val >= 10 ? Math.round(val).toLocaleString() : val.toFixed(1);
+      let barCls = '';
+      if (r.isCap) {
+        if (val > (r.ul || 2300)) barCls = 'high';
+        else if (val > r.target) barCls = 'low';
+        if (val <= (r.ul || 2300) && val >= 500) metCount += 1;
+      } else {
+        if (r.ul && val > r.ul) barCls = 'high';
+        else if (pct < 60) barCls = 'low';
+        if (pct >= 75) metCount += 1;
+      }
+      const capLabel = r.isCap && r.ul ? `${dispVal} / <${r.ul} ${r.unit}` : `${dispVal} / ${r.target} ${r.unit} (${pct}%)`;
+      const fillW = Math.min(100, Math.max(2, r.isCap ? (val / (r.ul || 2300)) * 100 : pct));
+      return (
+        `<div class="micro-item">` +
+          `<div class="row-between"><span>${esc(r.label)}</span><span class="muted tabular">${esc(capLabel)}</span></div>` +
+          `<div class="micro-bar-track"><div class="micro-bar-fill ${barCls}" style="width:${fillW.toFixed(0)}%"></div></div>` +
+        `</div>`
+      );
+    }).join('');
+    return metCount;
+  }
+
+  function renderMealCustomList(mealId) {
+    const el = document.getElementById('mealCustomList_' + mealId);
+    if (!el) return;
+    const arr = activeCustomMeals[mealId] || [];
+    if (!arr.length) { el.innerHTML = ''; return; }
+    el.innerHTML = arr.map((ci, idx) =>
+      `<div class="custom-food-pill">` +
+        `<div><strong>${esc(ci.qtyLabel)} ${esc(ci.name)}</strong><div class="muted tabular">${ci.kcal} kcal &bull; ${ci.p}g P &bull; ${ci.f}g F &bull; ${ci.c}g C</div></div>` +
+        `<button type="button" class="btn-sm btn-danger rm-custom-food" data-meal="${esc(mealId)}" data-idx="${idx}">&times;</button>` +
+      `</div>`
+    ).join('');
+    el.querySelectorAll('.rm-custom-food').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = parseInt(btn.dataset.idx, 10);
+        activeCustomMeals[mealId] = (activeCustomMeals[mealId] || []).filter((_, x) => x !== i);
+        renderMealCustomList(mealId);
+        onDailyFieldTouched();
+      });
+    });
+  }
+
+  /* ---------------- Auto Food Search, USDA FDC & Quantity Calculator ---------------- */
+
+  function computeFoodPortion(food, qty, unit) {
+    const q = Math.max(0.01, Number(qty) || 1);
+    let grams = q * 100;
+    let label = `${q} ${unit}`;
+    if (unit === 'g' || unit === 'ml') {
+      grams = q;
+      label = `${q}${unit}`;
+    } else if (unit === 'oz') {
+      grams = q * 28.3495;
+      label = `${q} oz`;
+    } else if (unit === 'tbsp') {
+      grams = q * (food.tbspG || 15);
+      label = `${q} tbsp`;
+    } else if (unit === 'tsp') {
+      grams = q * (food.tspG || 5);
+      label = `${q} tsp`;
+    } else if (unit === 'cup') {
+      grams = q * (food.cupG || 240);
+      label = `${q} cup`;
+    } else {
+      grams = q * (food.servingG || 100);
+      label = `${q}x (${food.servingLabel || (food.servingG || 100) + 'g'})`;
+    }
+    const factor = grams / 100;
+    const p100 = food.per100g || {};
+    const micros = {};
+    MICRO_KEYS.forEach((k) => {
+      micros[k] = Math.round(((Number(p100[k]) || 0) * factor) * 10) / 10;
+    });
+    return {
+      name: food.name,
+      qty: q,
+      unit,
+      qtyLabel: label,
+      grams: Math.round(grams),
+      kcal: Math.round((Number(p100.kcal) || 0) * factor),
+      p: Math.round((Number(p100.p) || 0) * factor * 10) / 10,
+      f: Math.round((Number(p100.f) || 0) * factor * 10) / 10,
+      c: Math.round((Number(p100.c) || 0) * factor * 10) / 10,
+      fib: Math.round((Number(p100.fib) || 0) * factor * 10) / 10,
+      micros
+    };
+  }
+
+  function extractUsdaNutrients(foodNutrients) {
+    const out = { kcal: 0, p: 0, f: 0, c: 0, fib: 0 };
+    MICRO_KEYS.forEach((k) => { out[k] = 0; });
+    (foodNutrients || []).forEach((n) => {
+      const id = Number(n.nutrientId);
+      const num = String(n.nutrientNumber || '');
+      const unit = String(n.unitName || '').toUpperCase();
+      const val = Number(n.value) || 0;
+      if ((id === 1008 || num === '208' || id === 2047 || id === 2048) && unit === 'KCAL') {
+        if (!out.kcal || id === 1008 || num === '208') out.kcal = val;
+      } else if (id === 1003 || num === '203') out.p = val;
+      else if (id === 1004 || num === '204') out.f = val;
+      else if (id === 1005 || num === '205') out.c = val;
+      else if (id === 1079 || num === '291') out.fib = val;
+      else if (id === 1087 || num === '301') out.ca = val;
+      else if (id === 1089 || num === '303') out.fe = val;
+      else if (id === 1090 || num === '304') out.mg = val;
+      else if (id === 1092 || num === '306') out.k = val;
+      else if (id === 1093 || num === '307') out.na = val;
+      else if (id === 1095 || num === '309') out.zn = val;
+      else if (id === 1106 || num === '320') out.vitA = val;
+      else if ((id === 1104 || num === '318') && !out.vitA) out.vitA = val * 0.3;
+      else if (id === 1162 || num === '401') out.vitC = val;
+      else if (id === 1110 || num === '324') out.vitD = unit === 'UG' ? val * 40 : val;
+      else if (id === 1114 || num === '328') { if (!out.vitD) out.vitD = val * 40; }
+      else if (id === 1109 || num === '323') out.vitE = val;
+      else if (id === 1185 || num === '430') out.vitK = val;
+      else if (id === 1178 || num === '418') out.b12 = val;
+    });
+    return out;
+  }
+
+  function openFoodModal(mealId) {
+    foodModalMealId = mealId;
+    const mealDef = (config.meals || []).find((m) => m.id === mealId);
+    document.getElementById('foodModalTitle').textContent = `Add Food to ${mealDef ? mealDef.title : mealId}`;
+    document.getElementById('inFoodQuery').value = '';
+    selectedFoodDef = null;
+    document.getElementById('foodSelectedBox').classList.add('hidden');
+    document.getElementById('foodModalWrap').classList.remove('hidden');
+    filterPantryResults('');
+    setTimeout(() => document.getElementById('inFoodQuery').focus(), 40);
+  }
+
+  function filterPantryResults(query) {
+    const q = query.trim().toLowerCase();
+    const pantry = Array.isArray(config.foodDb) ? config.foodDb : [];
+    const matches = q
+      ? pantry.filter((f) => f.name.toLowerCase().includes(q)).slice(0, 8)
+      : pantry.slice(0, 8);
+    foodSearchPool = matches.map((f) => ({ ...f, source: 'Pantry' }));
+    renderFoodSearchResults(q);
+  }
+
+  function renderFoodSearchResults(queryText) {
+    const el = document.getElementById('foodSearchResults');
+    if (!foodSearchPool.length) {
+      el.innerHTML = `<div class="muted" style="padding:8px;">No pantry match for "${esc(queryText)}". Tap <strong>Search USDA</strong> above to look it up automatically!</div>`;
+      return;
+    }
+    el.innerHTML = foodSearchPool.map((f, idx) =>
+      `<button type="button" class="search-res-item ${selectedFoodDef && selectedFoodDef.name === f.name && selectedFoodDef.source === f.source ? 'active' : ''}" data-idx="${idx}">` +
+        `<div style="min-width:0;flex:1;"><strong style="font-size:12.5px;">${esc(f.name)}</strong><div class="muted">${esc(f.servingLabel || '100g')} &bull; ${esc(f.source)}</div></div>` +
+        `<span class="muted tabular">${Math.round((f.per100g && f.per100g.kcal) || 0)} kcal/100g</span>` +
+      `</button>`
+    ).join('');
+    el.querySelectorAll('.search-res-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedFoodDef = foodSearchPool[parseInt(btn.dataset.idx, 10)];
+        renderFoodSearchResults(queryText);
+        showSelectedFoodConfig();
+      });
+    });
+  }
+
+  function showSelectedFoodConfig() {
+    if (!selectedFoodDef) return;
+    document.getElementById('foodSelectedBox').classList.remove('hidden');
+    document.getElementById('lblSelectedFood').textContent = selectedFoodDef.name;
+    document.getElementById('lblSelectedSource').textContent = selectedFoodDef.source || 'Pantry';
+    const isUsda = selectedFoodDef.source === 'USDA';
+    document.getElementById('saveToPantryWrap').classList.toggle('hidden', !isUsda);
+
+    const unitSel = document.getElementById('inFoodUnit');
+    const srvOpt = unitSel.querySelector('option[value="serving"]');
+    if (srvOpt) srvOpt.textContent = selectedFoodDef.servingLabel ? `serving (${selectedFoodDef.servingLabel})` : 'serving (100g)';
+    updateFoodCalcPreview();
+  }
+
+  function updateFoodCalcPreview() {
+    if (!selectedFoodDef) return;
+    const qty = document.getElementById('inFoodQty').value;
+    const unit = document.getElementById('inFoodUnit').value;
+    const calc = computeFoodPortion(selectedFoodDef, qty, unit);
+    const m = calc.micros;
+    const topMicros = [
+      m.k ? `K ${Math.round(m.k)}mg` : '',
+      m.ca ? `Ca ${Math.round(m.ca)}mg` : '',
+      m.mg ? `Mg ${Math.round(m.mg)}mg` : '',
+      m.zn ? `Zn ${m.zn}mg` : '',
+      m.vitC ? `VitC ${Math.round(m.vitC)}mg` : '',
+      m.vitD ? `VitD ${Math.round(m.vitD)}IU` : ''
+    ].filter(Boolean).join(' • ');
+    document.getElementById('foodCalcPreview').innerHTML =
+      `<strong>${calc.grams}g &rarr; ${calc.kcal} kcal</strong> &bull; ${calc.p}g P &bull; ${calc.f}g F &bull; ${calc.c}g C &bull; ${calc.fib}g Fib` +
+      (topMicros ? `<div style="margin-top:3px;">Micros: ${esc(topMicros)}</div>` : '');
   }
 
   function refreshTopHero() {
@@ -1743,6 +2054,15 @@
     const logs = [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date)).slice(-14);
     renderWaterChart(logs);
 
+    const microSample = logs.filter((l) => !l.isBaseline).slice(-7);
+    const avgSample = microSample.length ? microSample : logs.slice(-7);
+    const avgMicros = emptyMicros();
+    if (avgSample.length) {
+      avgSample.forEach((l) => addMicros(avgMicros, calcAllDayMacros(l).micros));
+      MICRO_KEYS.forEach((k) => { avgMicros[k] = avgMicros[k] / avgSample.length; });
+    }
+    renderMicroGrid('weeklyMicroGrid', avgMicros);
+
     const ePts = logs.filter((l) => l.energy).map((l) => ({ label: l.date.slice(5), y: Number(l.energy) }));
     const rPts = logs.filter((l) => l.reflux).map((l) => ({ label: l.date.slice(5), y: Number(l.reflux) }));
     const pulsePts = logs
@@ -2226,6 +2546,142 @@
   document.getElementById('btnExportJson').addEventListener('click', () => {
     downloadFile(`tracker_backup_${todayISO()}.json`, 'application/json', JSON.stringify(state, null, 2));
     showToast('Backup JSON downloaded');
+  });
+
+  // Food Modal Listeners & USDA Search
+  document.getElementById('btnCloseFoodModal').addEventListener('click', () => {
+    document.getElementById('foodModalWrap').classList.add('hidden');
+  });
+
+  document.getElementById('inFoodQuery').addEventListener('input', (e) => {
+    filterPantryResults(e.target.value);
+  });
+
+  document.getElementById('inFoodQty').addEventListener('input', updateFoodCalcPreview);
+  document.getElementById('inFoodUnit').addEventListener('change', updateFoodCalcPreview);
+
+  document.getElementById('btnUsdaSearch').addEventListener('click', async () => {
+    const q = document.getElementById('inFoodQuery').value.trim();
+    if (!q) return showToast('Type a food name first', true);
+    const btn = document.getElementById('btnUsdaSearch');
+    btn.disabled = true;
+    btn.textContent = 'Searching...';
+    const key = (config && config.usdaApiKey) ? config.usdaApiKey : 'DEMO_KEY';
+    const url = `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}&dataType=Foundation,SR%20Legacy,Survey%20(FNDDS)&pageSize=7&query=${encodeURIComponent(q)}`;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`USDA HTTP ${res.status}`);
+      const data = await res.json();
+      let foods = Array.isArray(data.foods) ? data.foods : [];
+      if (!foods.length) {
+        const r2 = await fetch(`https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}&pageSize=6&query=${encodeURIComponent(q)}`);
+        const d2 = await r2.json();
+        foods = Array.isArray(d2.foods) ? d2.foods : [];
+      }
+      if (!foods.length) {
+        showToast('No USDA results found — try simpler words like "mango" or "rice"', true);
+      } else {
+        foodSearchPool = foods.map((f) => {
+          const per100g = extractUsdaNutrients(f.foodNutrients);
+          let srvG = f.servingSize && f.servingSizeUnit && String(f.servingSizeUnit).toLowerCase() === 'g' ? Number(f.servingSize) : 100;
+          let srvLbl = srvG !== 100 ? `${srvG}g serving` : '100g';
+          let cupG = 240;
+          if (Array.isArray(f.foodMeasures) && f.foodMeasures.length) {
+            const firstM = f.foodMeasures.find((m) => m.gramWeight > 0);
+            if (firstM) {
+              srvG = Number(firstM.gramWeight);
+              srvLbl = `${firstM.disseminationText || '1 serving'} (${Math.round(srvG)}g)`;
+            }
+            const cupM = f.foodMeasures.find((m) => String(m.disseminationText || '').toLowerCase().includes('cup') && m.gramWeight > 0);
+            if (cupM) cupG = Number(cupM.gramWeight);
+          }
+          return {
+            id: 'usda_' + f.fdcId,
+            name: f.description,
+            servingG: srvG,
+            servingLabel: srvLbl,
+            cupG,
+            per100g,
+            source: 'USDA'
+          };
+        });
+        selectedFoodDef = foodSearchPool[0];
+        renderFoodSearchResults(q);
+        showSelectedFoodConfig();
+      }
+    } catch (err) {
+      showToast('USDA lookup error: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Search USDA';
+    }
+  });
+
+  document.getElementById('btnConfirmAddFood').addEventListener('click', async () => {
+    if (!selectedFoodDef || !foodModalMealId) return;
+    const qty = document.getElementById('inFoodQty').value;
+    const unit = document.getElementById('inFoodUnit').value;
+    const computed = computeFoodPortion(selectedFoodDef, qty, unit);
+    computed.id = 'cf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+
+    activeCustomMeals[foodModalMealId] = activeCustomMeals[foodModalMealId] || [];
+    activeCustomMeals[foodModalMealId].push(computed);
+    renderMealCustomList(foodModalMealId);
+    onDailyFieldTouched();
+
+    const shouldSavePantry = selectedFoodDef.source === 'USDA' && document.getElementById('cbSaveFoodToPantry').checked;
+    document.getElementById('foodModalWrap').classList.add('hidden');
+    showToast(`Added ${computed.qtyLabel} ${computed.name} (+${computed.kcal} kcal)`);
+
+    if (shouldSavePantry) {
+      const toSave = {
+        id: selectedFoodDef.id || ('custom_' + Date.now()),
+        name: selectedFoodDef.name,
+        servingG: selectedFoodDef.servingG || 100,
+        servingLabel: selectedFoodDef.servingLabel || '100g',
+        cupG: selectedFoodDef.cupG || 240,
+        per100g: selectedFoodDef.per100g
+      };
+      const ok = await commitConfig((cfg) => {
+        cfg.foodDb = cfg.foodDb || [];
+        if (!cfg.foodDb.some((x) => x.name.toLowerCase() === toSave.name.toLowerCase())) {
+          cfg.foodDb.push(toSave);
+        }
+      }, `Add ${toSave.name} to Pantry`);
+      if (ok) {
+        const badge = document.getElementById('pantryCountBadge');
+        if (badge) badge.textContent = `${(config.foodDb || []).length} pantry foods`;
+      }
+    }
+  });
+
+  // Pantry & Dish Manager Forms
+  document.getElementById('addDishForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('inNewDish');
+    const dish = inp.value.trim();
+    if (!dish) return;
+    const ok = await commitConfig((cfg) => {
+      cfg.dishes = cfg.dishes || [];
+      if (!cfg.dishes.includes(dish)) cfg.dishes.unshift(dish);
+    }, `Add custom dish: ${dish}`);
+    if (ok) {
+      inp.value = '';
+      buildDailyStaticUI();
+      loadDayIntoForm(document.getElementById('dailyDate').value || todayISO());
+      showToast(`Added "${dish}" to Lunch & Dinner options!`);
+    }
+  });
+
+  document.getElementById('usdaKeyForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('inUsdaKey');
+    const val = inp.value.trim();
+    const ok = await commitConfig((cfg) => { cfg.usdaApiKey = val; }, 'Update USDA FDC API key setting');
+    if (ok) {
+      inp.value = '';
+      showToast(val ? 'Personal USDA key saved!' : 'Reverted to built-in demo key');
+    }
   });
 
   document.getElementById('fileImport').addEventListener('change', (e) => {
