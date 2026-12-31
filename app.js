@@ -197,13 +197,95 @@
     return out.content && out.content.sha ? out.content.sha : null;
   }
 
+  async function ghWriteBinaryFile(path, base64Content, message) {
+    const url = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(creds.repo)}/contents/${path}`;
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        message: message || `Upload ${path}`,
+        content: base64Content
+      })
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const err = new Error(errBody.message || `GitHub PUT HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const out = await res.json();
+    return out.content && out.content.sha ? out.content.sha : null;
+  }
+
+  async function ghDeleteFileIfExists(path, message) {
+    const base = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(creds.repo)}/contents/${path}`;
+    const getRes = await fetch(`${base}?_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        Accept: 'application/vnd.github+json'
+      }
+    });
+    if (getRes.status === 404) return true;
+    if (!getRes.ok) throw new Error(`GitHub lookup HTTP ${getRes.status}`);
+    const meta = await getRes.json();
+    const delRes = await fetch(base, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        message: message || `Remove ${path}`,
+        sha: meta.sha
+      })
+    });
+    if (!delRes.ok && delRes.status !== 404) {
+      throw new Error(`GitHub DELETE HTTP ${delRes.status}`);
+    }
+    return true;
+  }
+
+  async function ghDownloadRawBlob(path, mimeType) {
+    const url = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(creds.repo)}/contents/${path}?_t=${Date.now()}`;
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        Accept: 'application/vnd.github.raw'
+      }
+    });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const buf = await res.arrayBuffer();
+    return new Blob([buf], { type: mimeType || 'application/pdf' });
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const comma = res.indexOf(',');
+        resolve(comma >= 0 ? res.slice(comma + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('Could not read selected file'));
+      reader.readAsDataURL(file);
+    });
+  }
+
   function normalizeState(raw) {
     const s = raw && typeof raw === 'object' ? raw : {};
     return {
       dailyLogs: Array.isArray(s.dailyLogs) ? s.dailyLogs : [],
       workouts: Array.isArray(s.workouts) ? s.workouts : [],
       expenses: Array.isArray(s.expenses) ? s.expenses : [],
-      clinic: s.clinic && typeof s.clinic === 'object' ? s.clinic : {}
+      clinic: s.clinic && typeof s.clinic === 'object' ? s.clinic : {},
+      labReports: Array.isArray(s.labReports) ? s.labReports : []
     };
   }
 
@@ -227,12 +309,20 @@
     } else if (op.kind === 'setClinic') {
       st.clinic = st.clinic || {};
       st.clinic[op.payload.id] = Boolean(op.payload.val);
+    } else if (op.kind === 'addLabReport') {
+      const r = op.payload;
+      st.labReports = (st.labReports || []).filter((x) => x.id !== r.id);
+      st.labReports.push(r);
+    } else if (op.kind === 'deleteLabReport') {
+      const id = op.payload;
+      st.labReports = (st.labReports || []).filter((x) => x.id !== id);
     } else if (op.kind === 'importBackup') {
       const p = normalizeState(op.payload);
       st.dailyLogs = p.dailyLogs;
       st.workouts = p.workouts;
       st.expenses = p.expenses;
       st.clinic = p.clinic;
+      st.labReports = p.labReports;
     }
   }
 
@@ -2155,6 +2245,67 @@
 
   /* ---------------- Clinic Checklist & Logs ---------------- */
 
+  function renderLabReports() {
+    const listEl = document.getElementById('labReportsList');
+    if (!listEl) return;
+    const reports = [...(state.labReports || [])].sort((a, b) =>
+      String(b.date || '').localeCompare(String(a.date || '')) ||
+      String(b.uploadedAt || '').localeCompare(String(a.uploadedAt || ''))
+    );
+    if (!reports.length) {
+      listEl.innerHTML = '<div class="muted" style="padding:8px 0;">No lab reports uploaded yet. Upload a PDF or clear photo above for AI review.</div>';
+      return;
+    }
+    listEl.innerHTML = '';
+    reports.forEach((r) => {
+      const analyzed = r.status === 'analyzed';
+      const card = document.createElement('div');
+      card.className = 'subcard lab-item';
+      card.innerHTML =
+        `<div class="row-between">` +
+          `<strong style="font-size:12.5px;word-break:break-word;">${esc(r.filename || r.path)}</strong>` +
+          `<span class="tag ${analyzed ? 'lab-status-done' : 'lab-status-pending'}">${analyzed ? 'Analyzed &#10003;' : 'Pending AI Review'}</span>` +
+        `</div>` +
+        `<div class="muted">${esc(r.date || '')} &bull; ${esc(r.sizeKB || 0)} KB${r.note ? ' &bull; ' + esc(r.note) : ''}</div>` +
+        (r.summary ? `<div class="lab-ai-box"><strong>AI Clinical Summary:</strong>\n${esc(r.summary)}</div>` : '') +
+        (r.adjustments ? `<div class="lab-ai-box lab-ai-adj"><strong>Strategy Adjustments:</strong>\n${esc(r.adjustments)}</div>` : '') +
+        (r.reviewedAt ? `<div class="muted" style="font-size:11px;">Reviewed ${esc(r.reviewedAt)} &bull; Educational guidance only; confirm abnormal results with a clinician.</div>` : '') +
+        `<div class="row-wrap" style="justify-content:flex-end;">` +
+          `<button type="button" class="btn-sm lab-dl-btn">Download</button>` +
+          `<button type="button" class="btn-sm btn-danger lab-del-btn">Delete</button>` +
+        `</div>`;
+
+      card.querySelector('.lab-dl-btn').addEventListener('click', async () => {
+        try {
+          const blob = await ghDownloadRawBlob(r.path, r.mime);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = r.filename || 'lab_report.pdf';
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+
+      card.querySelector('.lab-del-btn').addEventListener('click', async () => {
+        if (!confirm(`Delete ${r.filename || 'this lab report'} from private storage?`)) return;
+        try {
+          await ghDeleteFileIfExists(r.path, `Delete lab report ${r.filename || r.id}`);
+          await queueAndSyncOp('deleteLabReport', r.id, `Remove lab metadata ${r.filename || r.id}`);
+          renderLabReports();
+          renderClinicAndLogs();
+          showToast('Lab report deleted');
+        } catch (err) {
+          showToast('Delete failed: ' + err.message, true);
+        }
+      });
+
+      listEl.appendChild(card);
+    });
+  }
+
   function renderClinicAndLogs() {
     const cEl = document.getElementById('clinicList');
     cEl.innerHTML = '';
@@ -2178,6 +2329,8 @@
       cEl.appendChild(row);
     });
 
+    renderLabReports();
+
     const items = [];
     state.dailyLogs.forEach((l) => {
       const m = calcAllDayMacros(l);
@@ -2199,6 +2352,13 @@
         kind: 'Spend',
         date: ex.date,
         text: `$${(Number(ex.price) || 0).toFixed(2)} • ${ex.item} (${ex.vendor || ex.category})`
+      });
+    });
+    (state.labReports || []).forEach((r) => {
+      items.push({
+        kind: 'Lab Report',
+        date: r.date || '',
+        text: `${r.filename || r.path} • ${r.status === 'analyzed' ? 'Analyzed' : 'Pending AI Review'}`
       });
     });
     items.sort((a, b) => b.date.localeCompare(a.date));
@@ -2231,6 +2391,8 @@
     document.getElementById('expDate').value = today;
     document.getElementById('expTime').value = nowHHMM();
     document.getElementById('budgetMonth').value = today.slice(0, 7);
+    const inLabDateEl = document.getElementById('inLabDate');
+    if (inLabDateEl) inLabDateEl.value = today;
 
     const dowNames = ['Mon', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Mon'];
     const dow = dowNames[new Date().getDay()];
@@ -2574,6 +2736,7 @@
     const tr = calcRollingWeightTrend();
     const rateTxt = tr.ratePerWk !== null ? ` (${tr.ratePerWk >= 0 ? '+' : ''}${tr.ratePerWk.toFixed(2)} kg/wk)` : '';
     const recentWo = [...state.workouts].filter((w) => !w.isBaseline).slice(-5);
+    const pendingLabs = (state.labReports || []).filter((r) => r.status !== 'analyzed');
 
     const summary = [
       `Weekly Check-In (${todayISO()}) • Coach Score: ${coach.grade} (${coach.score}/100)`,
@@ -2582,6 +2745,7 @@
       `• Sleep On-Schedule: ${sleepOn}/7 | ${pmName}: ${pulseCount}/${recent.length}`,
       `• This Week Food Spend: $${wkSum.toFixed(2)}`,
       `• Workouts Logged: ${recentWo.length}`,
+      ...(pendingLabs.length ? [`• Pending Lab Reports for AI Review: ${pendingLabs.map((r) => `${r.filename} (${r.date})`).join(', ')}`] : []),
       ...recentWo.map((w) => `  - ${w.date} ${w.day}: ${(w.exercises || []).filter((e) => e.sets && e.sets.length).map((e) => `${e.name} (${e.sets[0].w}x${e.sets[0].r})`).slice(0, 3).join(', ')}`)
     ].join('\n');
 
@@ -2747,6 +2911,75 @@
     }
   });
 
+  document.getElementById('labUploadForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fileInput = document.getElementById('inLabFile');
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return showToast('Select a lab PDF or image first', true);
+
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const allowedExt = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'heic'];
+    if (!file.type.startsWith('image/') && file.type !== 'application/pdf' && !allowedExt.includes(ext)) {
+      return showToast('Please select a PDF or image file', true);
+    }
+
+    const labCfg = (config && config.labConfig) || {};
+    const maxMb = Number(labCfg.maxFileSizeMb) || 8;
+    const folder = String(labCfg.folder || 'labs').replace(/^\/+|\/+$/g, '');
+    if (file.size > maxMb * 1024 * 1024) {
+      return showToast(`File exceeds ${maxMb} MB limit — compress or split the PDF`, true);
+    }
+    if (!navigator.onLine) {
+      return showToast('Connect to the internet to upload lab PDFs', true);
+    }
+
+    const date = document.getElementById('inLabDate').value || todayISO();
+    const note = document.getElementById('inLabNote').value.trim();
+    const btn = document.getElementById('btnUploadLab');
+    const statusEl = document.getElementById('labUploadStatus');
+    btn.disabled = true;
+    btn.textContent = 'Uploading...';
+    statusEl.textContent = 'Uploading binary to private repository...';
+
+    try {
+      const b64 = await readFileAsBase64(file);
+      const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(8, 14);
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'lab_report.pdf';
+      const path = `${folder}/${date}_${stamp}_${safeName}`;
+
+      await ghWriteBinaryFile(path, b64, `Upload lab report ${safeName} (${date})`);
+
+      const reportMeta = {
+        id: 'lab_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        date,
+        filename: file.name,
+        path,
+        mime: file.type || (ext === 'pdf' ? 'application/pdf' : 'image/png'),
+        sizeKB: Math.max(1, Math.round(file.size / 1024)),
+        note,
+        status: 'pending_analysis',
+        summary: '',
+        adjustments: '',
+        reviewedAt: '',
+        uploadedAt: new Date().toISOString()
+      };
+
+      const ok = await queueAndSyncOp('addLabReport', reportMeta, `Add lab report ${file.name}`);
+      fileInput.value = '';
+      document.getElementById('inLabNote').value = '';
+      renderLabReports();
+      renderClinicAndLogs();
+      statusEl.textContent = ok ? 'Uploaded! Ready for AI review.' : 'Binary uploaded; metadata queued.';
+      showToast(ok ? 'Lab report uploaded for AI analysis!' : 'PDF stored; metadata sync queued', !ok);
+    } catch (err) {
+      statusEl.textContent = 'Upload failed.';
+      showToast('Lab upload error: ' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Upload Lab Report';
+    }
+  });
+
   document.getElementById('fileImport').addEventListener('change', (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -2865,9 +3098,18 @@
       ]
     },
     clinic: {
-      title: 'Medical & Preventive Checklist',
+      title: 'Preventive Health Checklist',
       bullets: [
-        'Loaded privately from your personal config repo; checking an item saves completion directly to your private GitHub file.'
+        'General adult preventive screening milestones loaded from your private configuration.',
+        'Checking an item saves completion status directly to your private GitHub repository.'
+      ]
+    },
+    labs: {
+      title: 'Lab Reports (PDF / Image) & AI Review',
+      bullets: [
+        '<strong>Private Upload:</strong> Lab PDFs and photos are stored securely in your private GitHub repository (<code>labs/</code>), never on any public site.',
+        '<strong>AI Strategy Adjustment:</strong> Uploaded reports marked <em>Pending AI Review</em> are read by your Sunday AI Coach (or by telling your Antigravity assistant anytime), which summarizes markers and updates nutrition/supplement/training targets.',
+        '<strong>Safety Reminder:</strong> AI feedback is educational only; always review abnormal results or new symptoms with a licensed physician.'
       ]
     },
     pantry: {
