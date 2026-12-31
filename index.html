@@ -17,6 +17,60 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <!-- AUTO FOOD & QUANTITY PICKER MODAL (Calculates Calories, Macros & 12 Micronutrients) -->
+  <div id="foodModalWrap" class="food-modal-backdrop hidden">
+    <div class="card food-modal">
+      <div class="section-head">
+        <div>
+          <h2 id="foodModalTitle">Add Food &amp; Quantity</h2>
+          <div class="muted">Calculates calories, macros &amp; micronutrients automatically</div>
+        </div>
+        <button type="button" id="btnCloseFoodModal" class="btn-sm">Close</button>
+      </div>
+
+      <div class="field">
+        <span>Search Pantry or Type Any Food (e.g. "chicken", "mango", "quinoa")</span>
+        <div class="row-wrap">
+          <input id="inFoodQuery" type="text" placeholder="Type food name..." style="flex:1;min-width:150px;" />
+          <button type="button" id="btnUsdaSearch" class="btn-primary">Search USDA</button>
+        </div>
+      </div>
+
+      <div id="foodSearchResults" class="search-results-list"></div>
+
+      <div id="foodSelectedBox" class="subcard stack-sm hidden">
+        <div class="row-between">
+          <strong id="lblSelectedFood" style="font-size:13px;">--</strong>
+          <span id="lblSelectedSource" class="tag neutral">Pantry</span>
+        </div>
+        <div class="grid-form-2">
+          <label class="field">
+            <span>Quantity</span>
+            <input id="inFoodQty" type="number" step="0.1" min="0.1" value="1" inputmode="decimal" class="tabular" />
+          </label>
+          <label class="field">
+            <span>Unit</span>
+            <select id="inFoodUnit">
+              <option value="serving">serving / piece</option>
+              <option value="g">grams (g)</option>
+              <option value="ml">milliliters (ml)</option>
+              <option value="cup">cup</option>
+              <option value="tbsp">tbsp</option>
+              <option value="tsp">tsp</option>
+              <option value="oz">oz</option>
+            </select>
+          </label>
+        </div>
+        <div id="foodCalcPreview" class="subcard muted tabular" style="background:var(--card);">--</div>
+        <label id="saveToPantryWrap" class="row-wrap muted hidden" style="cursor:pointer;">
+          <input type="checkbox" id="cbSaveFoodToPantry" checked />
+          <span>Also save to my permanent Food Pantry for offline 1-tap reuse</span>
+        </label>
+        <button type="button" id="btnConfirmAddFood" class="btn-accent btn-full">Add to This Meal</button>
+      </div>
+    </div>
+  </div>
+
   <!-- AUTH / UNLOCK GATE (Zero personal/medical info stored in this public app shell) -->
   <main id="authScreen" class="auth-wrap">
     <form id="authForm" class="card auth-card">
@@ -291,6 +345,15 @@
           <div class="card stack-sm">
             <textarea id="inDayNote" rows="2" placeholder="Daily note (digestion, sleep, energy, coffee tolerance)..."></textarea>
             <button id="btnSaveDayBottom" type="button" class="btn-primary btn-full">Save &amp; Sync Day to GitHub</button>
+          </div>
+
+          <!-- Daily Auto-Calculated Micronutrients Panel -->
+          <div class="card stack-sm" id="dailyMicroCard">
+            <div class="section-head">
+              <h2>Vitamins &amp; Minerals Today</h2>
+              <span id="microSummaryTag" class="tag neutral">0/12 &ge;75%</span>
+            </div>
+            <div id="dailyMicroGrid" class="micro-grid"></div>
           </div>
         </div>
       </div>
@@ -582,6 +645,14 @@
         </div>
         <div id="patternCard" class="stack-sm"></div>
       </div>
+
+      <div class="card stack-sm">
+        <div class="section-head">
+          <h3>7-Day Average Micronutrients vs. Daily Targets</h3>
+          <span class="muted">Auto-aggregated across meals &amp; custom foods</span>
+        </div>
+        <div id="weeklyMicroGrid" class="micro-grid"></div>
+      </div>
     </section>
 
     <!-- TAB 5: HEALTH CHECKLIST & SYNC -->
@@ -607,6 +678,21 @@
               <input id="fileImport" type="file" accept=".json" class="hidden" />
             </label>
           </div>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="section-head">
+            <h2>Pantry &amp; Menu Settings</h2>
+            <span id="pantryCountBadge" class="tag neutral">0 foods</span>
+          </div>
+          <form id="addDishForm" class="row-wrap">
+            <input id="inNewDish" type="text" placeholder="Add permanent shared dish..." style="flex:1;min-width:160px;" />
+            <button type="submit" class="btn-primary">Add Dish</button>
+          </form>
+          <form id="usdaKeyForm" class="row-wrap">
+            <input id="inUsdaKey" type="password" placeholder="Optional USDA FDC key (blank = built-in demo key)" style="flex:1;min-width:160px;" />
+            <button type="submit" class="btn-sm">Save Key</button>
+          </form>
         </div>
 
         <div class="card stack-sm">
