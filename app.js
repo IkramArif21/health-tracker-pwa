@@ -1021,6 +1021,7 @@
             `<div class="meal-head-title">` +
               `<strong>${esc(m.title)}</strong>` +
               `<span id="mealCountBadge_${esc(m.id)}" class="tag neutral">0 checked</span>` +
+              `<button type="button" class="help-btn meal-help-btn" data-help="meals" aria-label="Meal Info">?</button>` +
             `</div>` +
             `<div id="mealSub_${esc(m.id)}" class="muted tabular">0 kcal &bull; 0g P</div>` +
           `</div>` +
@@ -1038,6 +1039,13 @@
       const timeInput = card.querySelector(`#mealTime_${m.id}`);
       timeInput.addEventListener('click', (ev) => ev.stopPropagation());
       timeInput.addEventListener('change', onDailyFieldTouched);
+      const helpBtn = card.querySelector('.meal-help-btn');
+      if (helpBtn) {
+        helpBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openHelpModal('meals');
+        });
+      }
 
       header.addEventListener('click', () => {
         if (expandedMeals.has(m.id)) expandedMeals.delete(m.id);
@@ -2699,6 +2707,155 @@
       }
     };
     reader.readAsText(file);
+  });
+
+  const HELP_TOPICS = {
+    hero: {
+      title: 'Today At A Glance',
+      bullets: [
+        '<strong>Outer Fuel Ring:</strong> Compares calories eaten today against your estimated daily calorie burn + lean-gain target.',
+        '<strong>Middle Water Ring:</strong> Tracks logged Liters of water toward your daily hydration target.',
+        '<strong>Inner Habits Ring:</strong> Percentage of daily non-negotiable activities checked off today.',
+        '<strong>Metrics & Chips:</strong> Shows live scale weight + 7-day rolling weekly pace, Intake vs Burned (Net balance), weekly spending, your Coach grade, and live personal insights.'
+      ]
+    },
+    water: {
+      title: 'Hydration (Liters)',
+      bullets: [
+        'Tap <strong>-0.25L, +0.25L, +0.50L, or +1.0L</strong> anytime—your change saves and syncs to your private GitHub file automatically after ~1 second.',
+        'The wave bottle turns bright green once you hit <strong>100%</strong> of your daily target.'
+      ]
+    },
+    meals: {
+      title: 'Meals, Portions & Auto Food Lookup',
+      bullets: [
+        '<strong>1-Tap Presets:</strong> Click a preset pill to quickly fill common meal items, or expand the card (tap its header) to check/uncheck individual items.',
+        '<strong>Shared Meals:</strong> Choosing a dish name logs what you ate for trigger analysis, while <strong>checking the portion boxes</strong> (or tapping the preset) adds the calories and nutrients. Checking <strong>Skipped pooled pot oil</strong> subtracts extra cooking fat.',
+        '<strong>+ Add Extra Food & Quantity:</strong> Search your built-in Pantry or click <strong>Search USDA</strong> for any food, pick quantity/unit, and calories + macros + 12 micronutrients calculate automatically.'
+      ]
+    },
+    biometrics: {
+      title: 'Biometrics & Calorie Burn Calculation',
+      bullets: [
+        '<strong>Automatic Daily Burn:</strong> Computes resting metabolism (BMR from height, age & live weight) &times; desk factor + checked Walk habits + sets &amp; cardio from your saved <strong>Gym</strong> workout.',
+        '<strong>Steps (Optional):</strong> If you enter >3,000 steps, it overrides default walk calories without double-counting.',
+        '<strong>Watch Active kcal (Optional):</strong> If entered from a wearable, calculates Resting BMR &times; 1.15 + Watch Active calories directly.',
+        '<strong>Reflux (1-5) & Energy (1-10):</strong> Feeds charts and automated correlation insights.'
+      ]
+    },
+    markers: {
+      title: 'Private Recovery Markers',
+      bullets: [
+        'Code-worded fields loaded solely from your private config file (never exposed in public code).',
+        'Tap a status option and optional time to correlate morning/recovery patterns alongside sleep duration and workout load.'
+      ]
+    },
+    activities: {
+      title: 'Activities & Timings',
+      bullets: [
+        'Check any habit when completed; its time auto-fills with your default target time (tap the clock to adjust exact <strong>HH:MM</strong>).',
+        'Checked <strong>Walk</strong> items automatically add walking burn calories unless overridden by Steps or Watch Active kcal.'
+      ]
+    },
+    micros: {
+      title: 'Vitamins & Minerals Today',
+      bullets: [
+        'Automatically sums <strong>12 core vitamins &amp; minerals</strong> across checked meal items, added custom foods, and checked supplements.',
+        'Normal nutrients target <strong>&ge;75-100% RDA</strong> (green at high coverage, amber below 60%).',
+        '<strong>Sodium</strong> acts as a ceiling guardrail: green &le;1,500 mg, amber safe zone up to 2,300 mg, red above 2,300 mg.'
+      ]
+    },
+    gym: {
+      title: 'Gym Logger, PRs & Auto Rest Timer',
+      bullets: [
+        '<strong>Tap &#10003; on any Set:</strong> Marks it done, adds its volume to today\'s total, and <strong>auto-starts your 60s/90s/2m rest countdown</strong> (with chime + vibration).',
+        '<strong>PR! Badge:</strong> Appears automatically whenever your weight or estimated 1RM beats your best previous session for that lift.',
+        '<strong>Save &amp; Sync Workout:</strong> Stores sets for Double Progression pre-fill next time AND adds your lifting + Zone 2 cardio calories to Daily Energy Burned.'
+      ]
+    },
+    budget: {
+      title: 'Grocery, Bulk Order & Dine-Out Tracker',
+      bullets: [
+        'Enter <strong>your personal share only</strong> across Weekly Breakfast+Snack, Weekly Lunch+Dinner, Monthly Amazon/Costco, and Dine-Out.',
+        '<strong>Weekly cards</strong> cover Mon-Sun of the current week; <strong>Monthly totals &amp; bar chart</strong> reflect the Month selector.',
+        '<strong>Dine-Out Reactions:</strong> Logging meal time and post-meal feeling (Great / Mild Bloat / Reflux / Crash) surfaces food triggers automatically.'
+      ]
+    },
+    coach: {
+      title: 'Weekly Coach Scorecard',
+      bullets: [
+        'Grades your rolling 7-day compliance <strong>0-100 (A+ to C)</strong> across Nutrition/Surplus (30), Gym Workouts (25), Hydration &amp; Digestion (20), Sleep (15), and Breakfast Budget (10).',
+        'Use <strong>What To Improve Next</strong> for quick weekly course-correction, or copy your Weekly Summary in <strong>Health &amp; Sync</strong> for deeper coaching.'
+      ]
+    },
+    energy: {
+      title: 'Daily Calories In vs. Burned & Real Burn',
+      bullets: [
+        'Compares daily food <strong>Intake</strong> against calculated <strong>Burned</strong> (BMR base + Walks + Gym, or Watch override) to show Net surplus/deficit.',
+        '<strong>Empirical 14d Real Burn:</strong> Appears once you have 7+ weighed days, solving your real metabolism from actual intake vs rolling weight change.'
+      ]
+    },
+    heatmap: {
+      title: '12-Week Consistency Heatmap',
+      bullets: [
+        'Columns run week-by-week (Mon top &rarr; Sun bottom) across the last 12 weeks.',
+        'Brightest teal = workout + solid meals/hydration; medium = strong nutrition/hydration; light = partial log. Tap any tile to inspect that day.'
+      ]
+    },
+    weightChart: {
+      title: 'Weight & 7-Day Rolling Trend',
+      bullets: [
+        'Dotted line/dots show daily scale readings (which bounce naturally from water, carbs, and sodium).',
+        'Thick line shows your <strong>7-day rolling trend</strong> so you can track clean mass progress accurately without overreacting to single weigh-ins.'
+      ]
+    },
+    clinic: {
+      title: 'Medical & Preventive Checklist',
+      bullets: [
+        'Loaded privately from your personal config repo; checking an item saves completion directly to your private GitHub file.'
+      ]
+    },
+    pantry: {
+      title: 'Pantry & Menu Settings',
+      bullets: [
+        '<strong>Add Dish:</strong> Permanently adds a new dish option to both Lunch and Dinner dropdowns inside your private config repo.',
+        '<strong>Optional USDA Key:</strong> Built-in demo key handles ~30 online food lookups/hr for free; optionally save your own free USDA FDC key for 1,000/hr.'
+      ]
+    }
+  };
+
+  function openHelpModal(topicKey) {
+    const t = HELP_TOPICS[topicKey] || { title: 'App Guide', bullets: ['Log meals, hydration, workouts, and expenses daily to sync with your private repository.'] };
+    document.getElementById('helpModalTitle').textContent = t.title;
+    document.getElementById('helpModalBody').innerHTML = t.bullets.map((b) => `<li>${b}</li>`).join('');
+    document.getElementById('helpModalWrap').classList.remove('hidden');
+  }
+
+  document.querySelectorAll('.help-btn[data-help]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openHelpModal(btn.dataset.help);
+    });
+  });
+
+  ['btnCloseHelpModal', 'btnOkHelpModal'].forEach((id) => {
+    document.getElementById(id).addEventListener('click', () => {
+      document.getElementById('helpModalWrap').classList.add('hidden');
+    });
+  });
+
+  ['helpModalWrap', 'foodModalWrap'].forEach((wrapId) => {
+    const wrap = document.getElementById(wrapId);
+    wrap.addEventListener('click', (ev) => {
+      if (ev.target === wrap) wrap.classList.add('hidden');
+    });
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      document.getElementById('helpModalWrap').classList.add('hidden');
+      document.getElementById('foodModalWrap').classList.add('hidden');
+    }
   });
 
   initAuth();
