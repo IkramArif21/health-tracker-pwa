@@ -666,12 +666,43 @@
 
     <!-- TAB 5: HEALTH CHECKLIST & SYNC -->
     <section id="tab-sync" class="hidden grid-2">
-      <div class="card stack-sm">
-        <div class="section-head">
-          <h2>Medical &amp; Preventive Checklist</h2>
-          <button type="button" class="help-btn" data-help="clinic" aria-label="Clinic Checklist Help">?</button>
+      <div class="stack">
+        <div class="card stack-sm">
+          <div class="section-head">
+            <h2>Preventive Health Checklist</h2>
+            <button type="button" class="help-btn" data-help="clinic" aria-label="Clinic Checklist Help">?</button>
+          </div>
+          <div id="clinicList" class="stack-sm"></div>
         </div>
-        <div id="clinicList" class="stack-sm"></div>
+
+        <div class="card stack-sm">
+          <div class="section-head">
+            <h2>Lab Reports (PDF / Image) &amp; AI Review</h2>
+            <button type="button" class="help-btn" data-help="labs" aria-label="Lab Reports Help">?</button>
+          </div>
+          <div class="muted">Upload lab PDFs or clear photos to your private repository. Your AI Coach reviews pending reports and adjusts strategy automatically.</div>
+          <form id="labUploadForm" class="stack-sm">
+            <label class="stack-sm">
+              <span class="muted">Select Lab File (PDF or Image, max 8 MB)</span>
+              <input id="inLabFile" type="file" accept=".pdf,application/pdf,image/*" required />
+            </label>
+            <div class="grid-2">
+              <label class="stack-sm">
+                <span class="muted">Test Date</span>
+                <input id="inLabDate" type="date" required />
+              </label>
+              <label class="stack-sm">
+                <span class="muted">Panel / Note (optional)</span>
+                <input id="inLabNote" type="text" placeholder="e.g. Lipid Panel, CBC, CMP, Vitamin D" maxlength="140" />
+              </label>
+            </div>
+            <div class="row-between">
+              <span id="labUploadStatus" class="muted"></span>
+              <button id="btnUploadLab" type="submit" class="btn-primary">Upload Lab Report</button>
+            </div>
+          </form>
+          <div id="labReportsList" class="stack-sm"></div>
+        </div>
       </div>
 
       <div class="stack">
