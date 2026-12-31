@@ -1277,6 +1277,42 @@
       sumTag.textContent = `${metCount}/${totalRdas} >=75% RDA`;
       sumTag.className = 'tag ' + (metCount >= 9 ? '' : (metCount >= 5 ? 'warn' : 'neutral'));
     }
+    renderMicroBoostHints(tot.micros, tot.kcal);
+  }
+
+  function renderMicroBoostHints(micros, totalKcal) {
+    const hintEl = document.getElementById('microBoostHint');
+    if (!hintEl) return;
+    if (totalKcal < 800 || !Array.isArray(config.foodDb) || !config.foodDb.length) {
+      hintEl.classList.add('hidden');
+      return;
+    }
+    const rdas = (config.microRdas || []).filter((r) => !r.isCap);
+    const lowList = rdas
+      .map((r) => ({ r, pct: ((Number(micros[r.id]) || 0) / (r.target || 1)) }))
+      .filter((x) => x.pct < 0.65)
+      .sort((a, b) => a.pct - b.pct)
+      .slice(0, 2);
+
+    if (!lowList.length) {
+      hintEl.innerHTML = '<strong>All tracked micronutrients well covered today!</strong>';
+      hintEl.classList.remove('hidden');
+      return;
+    }
+    const parts = lowList.map(({ r }) => {
+      const bestFoods = [...config.foodDb]
+        .filter((f) => f.per100g && Number(f.per100g[r.id]) > 0)
+        .sort((a, b) => {
+          const av = Number(a.per100g[r.id]) * ((a.servingG || 100) / 100);
+          const bv = Number(b.per100g[r.id]) * ((b.servingG || 100) / 100);
+          return bv - av;
+        })
+        .slice(0, 2)
+        .map((f) => f.name);
+      return `<strong>${esc(r.label)}</strong> low &rarr; add ${bestFoods.map(esc).join(' or ')}`;
+    });
+    hintEl.innerHTML = `<strong>Smart Food Boosts:</strong> ${parts.join(' &bull; ')}`;
+    hintEl.classList.remove('hidden');
   }
 
   function renderMicroGrid(containerId, micros) {
@@ -1540,11 +1576,20 @@
     document.getElementById('coachGreatList').innerHTML = coach.great.map((x) => `<li>${esc(x)}</li>`).join('');
     document.getElementById('coachImproveList').innerHTML = coach.improve.map((x) => `<li>${esc(x)}</li>`).join('');
 
-    // Smart Insights Strip
+    // Smart Insights Strip (Score chip jumps straight to Charts Scorecard)
     const { chips, details } = computeInsights();
     const strip = document.getElementById('smartInsights');
-    strip.innerHTML = [`Score ${coach.grade} (${coach.score}/100)`, ...chips].map((c) => `<span class="insight-chip">${esc(c)}</span>`).join('');
+    strip.innerHTML =
+      `<button type="button" id="chipCoachJump" class="insight-chip" style="border-color:var(--primary);font-weight:700;">Score ${esc(coach.grade)} (${coach.score}/100) &rarr;</button>` +
+      chips.map((c) => `<span class="insight-chip">${esc(c)}</span>`).join('');
     strip.classList.remove('hidden');
+    const jumpBtn = document.getElementById('chipCoachJump');
+    if (jumpBtn) {
+      jumpBtn.addEventListener('click', () => {
+        const chBtn = document.querySelector('.nav-btn[data-tab="charts"]');
+        if (chBtn) chBtn.click();
+      });
+    }
 
     const patEl = document.getElementById('patternCard');
     if (patEl) {
@@ -1647,6 +1692,16 @@
       const prev = found ? found.sets : null;
       const prevTxt = prev ? (found.fromExact ? 'Logged today' : 'Last: ' + prev.map((s) => `${s.w}lb×${s.r}`).join(' | ')) : 'First logged session';
 
+      // Double Progression check: if previous session hit upper rep target on all sets, suggest weight bump
+      let readyOverload = false;
+      if (prev && !found.fromExact && !/cluster|neg|round/i.test(ex.target || '')) {
+        const mRange = String(ex.target || '').match(/x\s*\d+\s*[-–]\s*(\d+)|x\s*(\d+)/i);
+        const upperRep = mRange ? parseInt(mRange[1] || mRange[2], 10) : 0;
+        if (upperRep > 0 && prev.length >= ex.sets && prev.every((s) => Number(s.w) > 0 && Number(s.r) >= upperRep)) {
+          readyOverload = true;
+        }
+      }
+
       let rowsHtml = '';
       for (let s = 0; s < ex.sets; s++) {
         const defW = prev && prev[s] ? prev[s].w : (prev && prev[0] ? prev[0].w : '');
@@ -1667,7 +1722,7 @@
       card.innerHTML =
         `<div class="row-between">` +
           `<div>` +
-            `<div class="row-wrap"><strong style="font-size:13px;">${idx + 1}. ${esc(ex.name)}</strong><span id="woPr_${idx}" class="tag pr hidden">PR!</span></div>` +
+            `<div class="row-wrap"><strong style="font-size:13px;">${idx + 1}. ${esc(ex.name)}</strong><span id="woPr_${idx}" class="tag pr hidden">PR!</span>${readyOverload ? '<span class="tag">Ready: +2.5-5 lb!</span>' : ''}</div>` +
             `<div class="muted">Target: ${esc(ex.target)} &bull; <strong style="color:var(--accent);">${esc(prevTxt)}</strong></div>` +
           `</div>` +
         `</div>` +
