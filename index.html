@@ -17,6 +17,18 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <!-- HELP / INFO POPUP MODAL -->
+  <div id="helpModalWrap" class="food-modal-backdrop hidden">
+    <div class="card food-modal">
+      <div class="section-head">
+        <h2 id="helpModalTitle">Help</h2>
+        <button type="button" id="btnCloseHelpModal" class="btn-sm">Close</button>
+      </div>
+      <ul id="helpModalBody" class="help-list"></ul>
+      <button type="button" id="btnOkHelpModal" class="btn-primary btn-full">Got it</button>
+    </div>
+  </div>
+
   <!-- AUTO FOOD & QUANTITY PICKER MODAL (Calculates Calories, Macros & 12 Micronutrients) -->
   <div id="foodModalWrap" class="food-modal-backdrop hidden">
     <div class="card food-modal">
@@ -148,6 +160,10 @@
 
     <!-- Apple Health Concentric Hero + Smart Insights -->
     <section class="card" id="heroCard">
+      <div class="row-between" style="margin-bottom:8px;">
+        <span class="muted" style="font-weight:600;">Today At A Glance</span>
+        <button type="button" class="help-btn" data-help="hero" aria-label="About Today Summary">?</button>
+      </div>
       <div class="hero-grid">
         <div class="hero-rings-wrap">
           <div id="heroRings"></div>
@@ -219,7 +235,7 @@
           <div id="waterBottleSvg"></div>
           <div style="flex:1;min-width:160px;">
             <div class="row-between">
-              <strong>Hydration (Liters)</strong>
+              <span class="row-wrap"><strong>Hydration (Liters)</strong><button type="button" class="help-btn" data-help="water" aria-label="Hydration Info">?</button></span>
               <span id="lblWaterBar" class="tabular" style="font-weight:700;color:var(--accent);">0.00 / 2.80 L</span>
             </div>
             <div class="water-track"><div id="waterBarFill" class="water-fill" style="width:0%"></div></div>
@@ -239,7 +255,7 @@
         <!-- Collapsible Granular Meals -->
         <div class="stack">
           <div class="row-between" style="padding:0 4px;">
-            <h2>Daily Meals &amp; Item Breakdown</h2>
+            <span class="row-wrap"><h2>Daily Meals &amp; Item Breakdown</h2><button type="button" class="help-btn" data-help="meals" aria-label="Meals Help">?</button></span>
             <div class="row-wrap">
               <button type="button" id="btnExpandMeals" class="btn-sm">Expand All</button>
               <button type="button" id="btnCollapseMeals" class="btn-sm">Compact All</button>
@@ -253,16 +269,8 @@
           <div class="card stack">
             <div class="section-head">
               <h2>Biometrics &amp; Recovery</h2>
-              <label class="field">
-                <span>Steps (optional)</span>
-                <input id="inSteps" type="number" inputmode="numeric" placeholder="Auto walks" class="tabular" />
-              </label>
-              <label class="field">
-                <span>Watch Active kcal (opt)</span>
-                <input id="inActiveKcal" type="number" inputmode="numeric" placeholder="Auto calc" class="tabular" />
-              </label>
+              <button type="button" class="help-btn" data-help="biometrics" aria-label="Biometrics Help">?</button>
             </div>
-            <div id="dailyBurnSummary" class="subcard muted tabular">Est. Burn: -- kcal</div>
             <div class="grid-form-2">
               <label class="field">
                 <span>AM Weight (kg)</span>
@@ -315,7 +323,7 @@
           <div class="card stack-sm" id="privateMarkersCard">
             <div class="section-head">
               <h2 id="lblMarkersTitle">Personal Check</h2>
-              <span class="muted">Code-worded &bull; Private</span>
+              <span class="row-wrap"><span class="muted">Code-worded &bull; Private</span><button type="button" class="help-btn" data-help="markers" aria-label="Markers Info">?</button></span>
             </div>
             <div class="subcard stack-sm">
               <div class="row-between">
@@ -337,7 +345,7 @@
           <div class="card stack-sm">
             <div class="section-head">
               <h2>Activities &amp; Timings</h2>
-              <span class="muted">Check + Time</span>
+              <span class="row-wrap"><span class="muted">Check + Time</span><button type="button" class="help-btn" data-help="activities" aria-label="Activities Help">?</button></span>
             </div>
             <div id="activitiesContainer" class="stack-sm"></div>
           </div>
@@ -351,7 +359,7 @@
           <div class="card stack-sm" id="dailyMicroCard">
             <div class="section-head">
               <h2>Vitamins &amp; Minerals Today</h2>
-              <span id="microSummaryTag" class="tag neutral">0/12 &ge;75%</span>
+              <span class="row-wrap"><span id="microSummaryTag" class="tag neutral">0/12 &ge;75%</span><button type="button" class="help-btn" data-help="micros" aria-label="Micronutrients Help">?</button></span>
             </div>
             <div id="dailyMicroGrid" class="micro-grid"></div>
           </div>
@@ -364,7 +372,7 @@
       <!-- Sticky Floating Rest Timer & Session Volume Bar -->
       <div class="sticky-timer">
         <div>
-          <div style="font-weight:700;font-size:12.5px;" id="woSessionStats">0/0 sets &bull; 0 lb volume</div>
+          <div class="row-wrap"><span style="font-weight:700;font-size:12.5px;" id="woSessionStats">0/0 sets &bull; 0 lb volume</span><button type="button" class="help-btn" data-help="gym" aria-label="Gym Help">?</button></div>
           <div class="muted">Tap set &#10003; to auto-start rest countdown</div>
         </div>
         <div class="row-wrap">
@@ -428,7 +436,7 @@
     <section id="tab-budget" class="hidden stack">
       <div class="card row-between">
         <div>
-          <h2>Grocery, Shared Order &amp; Dine-Out Tracker</h2>
+          <div class="row-wrap"><h2>Grocery, Shared Order &amp; Dine-Out Tracker</h2><button type="button" class="help-btn" data-help="budget" aria-label="Budget Help">?</button></div>
           <div class="muted">Personal share across weekly groceries, monthly Costco/Amazon orders, and dine-out triggers.</div>
         </div>
         <div class="row-wrap">
@@ -543,7 +551,7 @@
       <div class="card stack" id="coachScorecard">
         <div class="coach-head">
           <div>
-            <h2>Weekly Coach Scorecard &amp; Feedback</h2>
+            <div class="row-wrap"><h2>Weekly Coach Scorecard &amp; Feedback</h2><button type="button" class="help-btn" data-help="coach" aria-label="Coach Score Help">?</button></div>
             <div id="coachVerdictSub" class="muted">Evaluating nutrition, surplus, gym, hydration, sleep, and digestion...</div>
           </div>
           <div id="coachGradeBadge" class="grade-badge">
@@ -567,7 +575,7 @@
       <div class="card stack-sm">
         <div class="row-between">
           <div>
-            <h3>Daily Calories In vs. Burned &amp; Net Balance</h3>
+            <div class="row-wrap"><h3>Daily Calories In vs. Burned &amp; Net Balance</h3><button type="button" class="help-btn" data-help="energy" aria-label="Energy Ledger Help">?</button></div>
             <div class="muted" id="adaptiveBurnBadge">BMR + Walks + Gym + Cardio (or Watch Active kcal)</div>
           </div>
           <button type="button" id="btnExportEnergyCsv" class="btn-sm">Export Energy CSV</button>
@@ -594,7 +602,7 @@
       <div class="card stack-sm">
         <div class="row-between">
           <div>
-            <h3>12-Week Consistency Heatmap</h3>
+            <div class="row-wrap"><h3>12-Week Consistency Heatmap</h3><button type="button" class="help-btn" data-help="heatmap" aria-label="Heatmap Help">?</button></div>
             <div class="muted">Darker teal = Gym + solid daily habits/nutrition</div>
           </div>
           <span id="heatmapDetail" class="tag neutral">Tap any square for day info</span>
@@ -605,7 +613,7 @@
       <div class="grid-2">
         <div class="card stack-sm">
           <div class="row-between">
-            <h3>Weight &amp; 7-Day Rolling Trend</h3>
+            <span class="row-wrap"><h3>Weight &amp; 7-Day Rolling Trend</h3><button type="button" class="help-btn" data-help="weightChart" aria-label="Weight Chart Help">?</button></span>
             <span class="muted" id="chartWeightGoal">Pace target</span>
           </div>
           <div id="chartWeight" class="chart-wrap"></div>
@@ -660,6 +668,7 @@
       <div class="card stack-sm">
         <div class="section-head">
           <h2>Medical &amp; Preventive Checklist</h2>
+          <button type="button" class="help-btn" data-help="clinic" aria-label="Clinic Checklist Help">?</button>
         </div>
         <div id="clinicList" class="stack-sm"></div>
       </div>
@@ -683,7 +692,7 @@
         <div class="card stack-sm">
           <div class="section-head">
             <h2>Pantry &amp; Menu Settings</h2>
-            <span id="pantryCountBadge" class="tag neutral">0 foods</span>
+            <span class="row-wrap"><span id="pantryCountBadge" class="tag neutral">0 foods</span><button type="button" class="help-btn" data-help="pantry" aria-label="Pantry Settings Help">?</button></span>
           </div>
           <form id="addDishForm" class="row-wrap">
             <input id="inNewDish" type="text" placeholder="Add permanent shared dish..." style="flex:1;min-width:160px;" />
