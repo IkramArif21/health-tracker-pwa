@@ -1,4 +1,4 @@
-const CACHE_NAME = 'h27-pwa-v1';
+const CACHE_NAME = 'h27-pwa-v2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -25,7 +25,6 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // Never intercept or cache GitHub API calls or non-GET requests
   if (event.request.method !== 'GET' || url.hostname === 'api.github.com') {
     return;
   }
