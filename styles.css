@@ -486,6 +486,52 @@ input[type="checkbox"] {
 .scroll-list { max-height: 410px; overflow-y: auto; }
 .chart-wrap { width: 100%; overflow-x: auto; }
 
+/* Coach Scorecard & Energy Ledger */
+.coach-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.grade-badge {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-weight: 800;
+  line-height: 1.05;
+  flex-shrink: 0;
+}
+.grade-badge.good { background: var(--accent); color: #ffffff; }
+.grade-badge.warn { background: var(--amber); color: #ffffff; }
+.coach-list { margin: 6px 0 0 0; padding-left: 18px; font-size: 12.5px; display: flex; flex-direction: column; gap: 5px; }
+
+.ledger-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  min-width: 540px;
+}
+.ledger-table th {
+  text-align: left;
+  padding: 8px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.ledger-table td {
+  padding: 8px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.net-pos { color: var(--accent); font-weight: 700; }
+.net-neg { color: var(--amber); font-weight: 700; }
+
 @media (max-width: 920px) {
   .hero-grid { grid-template-columns: 1fr; gap: 12px; }
   .hero-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
