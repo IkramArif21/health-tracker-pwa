@@ -4,26 +4,30 @@
   const AUTH_KEY = 'h27_auth_v1';
   const CACHE_CFG_KEY = 'h27_cache_config_v1';
   const CACHE_STATE_KEY = 'h27_cache_state_v1';
+  const QUEUE_KEY = 'h27_pending_ops_v1';
+  const DRAFT_PREFIX = 'h27_draft_day_';
 
-  let creds = null; // { owner, repo, token }
+  let creds = null;
   let config = null;
   let state = { dailyLogs: [], workouts: [], expenses: [], clinic: {} };
-  let stateSha = null;
+  let pendingOps = loadPendingQueue();
+  let isFlushing = false;
+
   let audioCtx = null;
   let timerId = null;
   let remSec = 0;
   let waterSyncTimer = null;
   let selectedReaction = '';
   let toastTimer = null;
+  const expandedMeals = new Set();
 
-  // Register Service Worker for fast iPhone Home Screen & offline shell caching
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     });
   }
 
-  /* ---------------- Utilities ---------------- */
+  /* ---------------- Generic Utilities ---------------- */
 
   function esc(str) {
     return String(str == null ? '' : str)
@@ -63,7 +67,7 @@
   function getMondayISO(dateStr) {
     const parts = dateStr.split('-').map(Number);
     const d = new Date(parts[0], parts[1] - 1, parts[2]);
-    const day = d.getDay(); // 0=Sun..6=Sat
+    const day = d.getDay();
     const diff = day === 0 ? -6 : 1 - day;
     d.setDate(d.getDate() + diff);
     const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
@@ -80,7 +84,7 @@
     el.textContent = msg;
     el.className = 'toast' + (isError ? ' is-err' : '');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = 'toast hidden'; }, 3600);
+    toastTimer = setTimeout(() => { el.className = 'toast hidden'; }, 3400);
   }
 
   function setSyncStatus(mode, text) {
@@ -88,6 +92,7 @@
     const lbl = document.getElementById('syncText');
     dot.className = 'dot' + (mode === 'syncing' ? ' syncing' : (mode === 'err' ? ' err' : ''));
     lbl.textContent = text;
+    updateQueueBadge();
   }
 
   function saveLocalCaches() {
@@ -97,7 +102,51 @@
     } catch (e) {}
   }
 
-  /* ---------------- GitHub API Storage ---------------- */
+  function loadPendingQueue() {
+    try {
+      const raw = localStorage.getItem(QUEUE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function savePendingQueue() {
+    try {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(pendingOps));
+    } catch (e) {}
+    updateQueueBadge();
+  }
+
+  function updateQueueBadge() {
+    const btn = document.getElementById('btnQueueSync');
+    if (!btn) return;
+    if (pendingOps.length > 0) {
+      btn.textContent = `Flush Queue (${pendingOps.length})`;
+      btn.classList.remove('hidden');
+    } else {
+      btn.classList.add('hidden');
+    }
+  }
+
+  function downloadFile(filename, mime, content) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function csvCell(v) {
+    const s = String(v == null ? '' : v);
+    if (/[,"\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  /* ---------------- GitHub REST API + Offline Sync Queue ---------------- */
 
   async function ghFetchFile(path) {
     const url = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(creds.repo)}/contents/${path}?_t=${Date.now()}`;
@@ -115,17 +164,11 @@
       throw err;
     }
     const json = await res.json();
-    const parsed = JSON.parse(b64ToUtf8(json.content));
-    return { data: parsed, sha: json.sha };
+    return { data: JSON.parse(b64ToUtf8(json.content)), sha: json.sha };
   }
 
   async function ghWriteFile(path, obj, sha, message) {
     const url = `https://api.github.com/repos/${encodeURIComponent(creds.owner)}/${encodeURIComponent(creds.repo)}/contents/${path}`;
-    const body = {
-      message: message || `Update ${path}`,
-      content: utf8ToB64(JSON.stringify(obj, null, 2)),
-      sha: sha || undefined
-    };
     const res = await fetch(url, {
       method: 'PUT',
       headers: {
@@ -133,7 +176,11 @@
         Accept: 'application/vnd.github+json',
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify({
+        message: message || `Update ${path}`,
+        content: utf8ToB64(JSON.stringify(obj, null, 2)),
+        sha: sha || undefined
+      })
     });
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -155,65 +202,115 @@
     };
   }
 
+  function applyOpToState(st, op) {
+    if (!op || !op.kind) return;
+    if (op.kind === 'upsertDay') {
+      const entry = op.payload;
+      st.dailyLogs = (st.dailyLogs || []).filter((l) => l.date !== entry.date);
+      st.dailyLogs.push(entry);
+    } else if (op.kind === 'upsertWorkout') {
+      const wo = op.payload;
+      st.workouts = (st.workouts || []).filter((w) => !(w.date === wo.date && w.day === wo.day));
+      st.workouts.push(wo);
+    } else if (op.kind === 'upsertExpense') {
+      const ex = op.payload;
+      st.expenses = (st.expenses || []).filter((x) => x.id !== ex.id);
+      st.expenses.push(ex);
+    } else if (op.kind === 'deleteExpense') {
+      const id = op.payload;
+      st.expenses = (st.expenses || []).filter((x) => x.id !== id);
+    } else if (op.kind === 'setClinic') {
+      st.clinic = st.clinic || {};
+      st.clinic[op.payload.id] = Boolean(op.payload.val);
+    } else if (op.kind === 'importBackup') {
+      const p = normalizeState(op.payload);
+      st.dailyLogs = p.dailyLogs;
+      st.workouts = p.workouts;
+      st.expenses = p.expenses;
+      st.clinic = p.clinic;
+    }
+  }
+
+  async function flushSyncQueue() {
+    if (isFlushing || !creds || !pendingOps.length) return true;
+    isFlushing = true;
+    setSyncStatus('syncing', `Syncing (${pendingOps.length})...`);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const opsSnapshot = [...pendingOps];
+          const latest = await ghFetchFile('state.json');
+          const freshState = normalizeState(latest.data);
+          opsSnapshot.forEach((op) => applyOpToState(freshState, op));
+          const msg = opsSnapshot.length === 1 ? opsSnapshot[0].msg : `Sync ${opsSnapshot.length} queued updates`;
+          await ghWriteFile('state.json', freshState, latest.sha, msg);
+          pendingOps = pendingOps.slice(opsSnapshot.length);
+          savePendingQueue();
+          state = freshState;
+          saveLocalCaches();
+          setSyncStatus('ok', 'Synced • Private GitHub');
+          return true;
+        } catch (err) {
+          if ((err.status === 409 || err.status === 422) && attempt === 0) continue;
+          setSyncStatus('err', `Queued (${pendingOps.length})`);
+          return false;
+        }
+      }
+      return false;
+    } finally {
+      isFlushing = false;
+    }
+  }
+
+  async function queueAndSyncOp(kind, payload, msg) {
+    const op = { kind, payload, msg, ts: Date.now() };
+    applyOpToState(state, op);
+    pendingOps.push(op);
+    savePendingQueue();
+    saveLocalCaches();
+    return flushSyncQueue();
+  }
+
   async function loadAllFromGitHub(isInitial) {
     setSyncStatus('syncing', 'Syncing...');
     try {
+      if (pendingOps.length) await flushSyncQueue();
       const [cfgRes, stateRes] = await Promise.all([
         ghFetchFile('config.json'),
         ghFetchFile('state.json')
       ]);
       config = cfgRes.data;
-      state = normalizeState(stateRes.data);
-      stateSha = stateRes.sha;
+      const remoteState = normalizeState(stateRes.data);
+      pendingOps.forEach((op) => applyOpToState(remoteState, op));
+      state = remoteState;
       saveLocalCaches();
-      setSyncStatus('ok', 'Synced • Private GitHub');
+      setSyncStatus(pendingOps.length ? 'err' : 'ok', pendingOps.length ? `Queued (${pendingOps.length})` : 'Synced • Private GitHub');
       return true;
     } catch (err) {
-      if (err.status === 401 || err.status === 403 || err.status === 404) {
-        throw err;
-      }
-      // Offline fallback from local cache if available
+      if (err.status === 401 || err.status === 403 || err.status === 404) throw err;
       const cachedCfg = localStorage.getItem(CACHE_CFG_KEY);
       const cachedState = localStorage.getItem(CACHE_STATE_KEY);
       if (cachedCfg && cachedState) {
         config = JSON.parse(cachedCfg);
         state = normalizeState(JSON.parse(cachedState));
-        setSyncStatus('err', 'Offline Cache');
-        if (!isInitial) showToast('Offline mode: loaded cached data', true);
+        setSyncStatus('err', pendingOps.length ? `Offline (${pendingOps.length} queued)` : 'Offline Cache');
+        if (!isInitial) showToast('Offline mode: using local cache', true);
         return true;
       }
       throw err;
     }
   }
 
-  async function commitState(mutatorFn, commitMsg) {
-    setSyncStatus('syncing', 'Saving...');
-    // Optimistically apply locally first so UI feels immediate
-    mutatorFn(state);
-    saveLocalCaches();
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const latest = await ghFetchFile('state.json');
-        const freshState = normalizeState(latest.data);
-        mutatorFn(freshState);
-        const newSha = await ghWriteFile('state.json', freshState, latest.sha, commitMsg);
-        state = freshState;
-        stateSha = newSha;
-        saveLocalCaches();
-        setSyncStatus('ok', 'Synced • Private GitHub');
-        return true;
-      } catch (err) {
-        if ((err.status === 409 || err.status === 422) && attempt === 0) {
-          continue; // Retry once on SHA race
+  window.addEventListener('online', () => {
+    if (pendingOps.length && creds) {
+      flushSyncQueue().then((ok) => {
+        if (ok) {
+          renderAll();
+          showToast('Connection restored — queued edits synced!');
         }
-        setSyncStatus('err', 'Sync Pending');
-        showToast('Saved locally, GitHub sync failed: ' + err.message, true);
-        return false;
-      }
+      });
     }
-    return false;
-  }
+  });
 
   /* ---------------- Auth Flow ---------------- */
 
@@ -257,18 +354,15 @@
     const repo = document.getElementById('inRepo').value.trim();
     const token = document.getElementById('inToken').value.trim();
     const remember = document.getElementById('inRemember').checked;
-
     if (!owner || !repo || !token) return;
+
     creds = { owner, repo, token };
     btn.disabled = true;
     btn.textContent = 'Connecting...';
     try {
       await loadAllFromGitHub(true);
-      if (remember) {
-        localStorage.setItem(AUTH_KEY, JSON.stringify(creds));
-      } else {
-        localStorage.removeItem(AUTH_KEY);
-      }
+      if (remember) localStorage.setItem(AUTH_KEY, JSON.stringify(creds));
+      else localStorage.removeItem(AUTH_KEY);
       bootstrapApp(false);
     } catch (err) {
       creds = null;
@@ -291,6 +385,7 @@
   document.getElementById('btnRefresh').addEventListener('click', async () => {
     try {
       await loadAllFromGitHub(false);
+      buildDailyStaticUI();
       renderAll();
       showToast('Synced latest data from private GitHub!');
     } catch (err) {
@@ -298,24 +393,62 @@
     }
   });
 
-  /* ---------------- Ring SVG Helper ---------------- */
+  document.getElementById('btnQueueSync').addEventListener('click', async () => {
+    const ok = await flushSyncQueue();
+    if (ok) {
+      renderAll();
+      showToast('All queued edits synced to GitHub!');
+    } else {
+      showToast('Still unable to sync queue — check internet.', true);
+    }
+  });
 
-  function ringSVG(pct, strokeColor) {
-    const clamped = Math.max(0, Math.min(100, pct));
-    const r = 20;
-    const c = 2 * Math.PI * r;
-    const offset = c - (clamped / 100) * c;
-    return (
-      '<svg class="ring-svg" viewBox="0 0 52 52">' +
-      '<circle cx="26" cy="26" r="' + r + '" fill="none" stroke="var(--border-subtle)" stroke-width="5" />' +
-      '<circle cx="26" cy="26" r="' + r + '" fill="none" stroke="' + strokeColor + '" stroke-width="5" stroke-linecap="round" ' +
-      'stroke-dasharray="' + c.toFixed(1) + '" stroke-dashoffset="' + offset.toFixed(1) + '" transform="rotate(-90 26 26)" />' +
-      '<text x="26" y="30" text-anchor="middle" font-size="11" font-weight="700" fill="var(--fg)">' + Math.round(clamped) + '%</text>' +
-      '</svg>'
-    );
+  /* ---------------- Graphics: Concentric Rings & Animated Wave Bottle ---------------- */
+
+  function renderConcentricRings(kcalPct, waterPct, habitPct) {
+    const specs = [
+      { r: 46, pct: kcalPct, color: 'var(--primary)', label: 'Fuel', val: `${Math.round(kcalPct)}%` },
+      { r: 34, pct: waterPct, color: 'var(--accent)', label: 'Water', val: `${Math.round(waterPct)}%` },
+      { r: 22, pct: habitPct, color: 'var(--amber)', label: 'Habits', val: `${Math.round(habitPct)}%` }
+    ];
+    let svg = '<svg class="hero-rings-svg" viewBox="0 0 112 112">';
+    specs.forEach((s) => {
+      const clamped = Math.max(0, Math.min(100, s.pct));
+      const c = 2 * Math.PI * s.r;
+      const off = c - (clamped / 100) * c;
+      svg += `<circle cx="56" cy="56" r="${s.r}" fill="none" stroke="var(--border-subtle)" stroke-width="8" />`;
+      svg += `<circle class="ring-arc" cx="56" cy="56" r="${s.r}" fill="none" stroke="${s.color}" stroke-width="8" stroke-linecap="round" ` +
+        `stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" transform="rotate(-90 56 56)" />`;
+    });
+    svg += '</svg>';
+    document.getElementById('heroRings').innerHTML = svg;
+
+    document.getElementById('heroRingLegend').innerHTML = specs.map((s) =>
+      `<div class="ring-leg-row"><span class="ring-swatch" style="background:${s.color};"></span>` +
+      `<span class="muted" style="min-width:44px;">${s.label}</span><strong class="tabular">${s.val}</strong></div>`
+    ).join('');
   }
 
-  /* ---------------- Meal & Macro Calculation ---------------- */
+  function renderWaterBottle(waterL, goalL) {
+    const pct = Math.max(0, Math.min(100, (waterL / Math.max(0.5, goalL)) * 100));
+    const fillTop = 64 - (pct / 100) * 48; // SVG y inside flask [16..64]
+    const waveCol = pct >= 100 ? '#10b981' : 'var(--accent)';
+    const waveBack = pct >= 100 ? 'rgba(16,185,129,0.35)' : 'rgba(13,148,136,0.35)';
+    const svg =
+      `<svg class="water-svg" viewBox="0 0 58 74">` +
+        `<defs><clipPath id="bottleClip"><rect x="11" y="16" width="36" height="50" rx="10" /></clipPath></defs>` +
+        `<rect x="21" y="6" width="16" height="7" rx="3" fill="var(--border)" />` +
+        `<rect x="11" y="16" width="36" height="50" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="2.2" />` +
+        `<g clip-path="url(#bottleClip)">` +
+          `<path d="M8 ${fillTop + 2} Q 20 ${fillTop - 3} 30 ${fillTop + 2} T 52 ${fillTop + 2} L 52 70 L 8 70 Z" fill="${waveBack}" />` +
+          `<path d="M8 ${fillTop} Q 19 ${fillTop + 4} 29 ${fillTop} T 52 ${fillTop} L 52 70 L 8 70 Z" fill="${waveCol}" />` +
+        `</g>` +
+        `<text x="29" y="46" text-anchor="middle" font-size="11" font-weight="700" fill="${pct > 52 ? '#ffffff' : 'var(--fg)'}">${Math.round(pct)}%</text>` +
+      `</svg>`;
+    document.getElementById('waterBottleSvg').innerHTML = svg;
+  }
+
+  /* ---------------- Nutrition, Drafts & Insights Math ---------------- */
 
   function calcMealMacros(mealDef, mealEntry) {
     const checked = new Set((mealEntry && Array.isArray(mealEntry.items)) ? mealEntry.items : []);
@@ -345,7 +478,8 @@
       p: Math.max(0, Math.round(p)),
       f: Math.max(0, Math.round(f)),
       c: Math.max(0, Math.round(c)),
-      fib: Math.max(0, Math.round(fib))
+      fib: Math.max(0, Math.round(fib)),
+      checkedCount: checked.size
     };
   }
 
@@ -354,14 +488,103 @@
     const mealsMap = (dayEntry && dayEntry.meals) ? dayEntry.meals : {};
     (config.meals || []).forEach((m) => {
       const sub = calcMealMacros(m, mealsMap[m.id]);
-      kcal += sub.kcal;
-      p += sub.p;
-      f += sub.f;
-      c += sub.c;
-      fib += sub.fib;
+      kcal += sub.kcal; p += sub.p; f += sub.f; c += sub.c; fib += sub.fib;
     });
     return { kcal, p, f, c, fib };
   }
+
+  function calcRollingWeightTrend() {
+    const weighted = [...state.dailyLogs]
+      .filter((l) => l.weight && Number(l.weight) > 0)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const trendPts = weighted.map((row, idx) => {
+      const start = Math.max(0, idx - 6);
+      const slice = weighted.slice(start, idx + 1);
+      const avg = slice.reduce((acc, x) => acc + Number(x.weight), 0) / slice.length;
+      return { date: row.date, label: row.date.slice(5), raw: Number(row.weight), trend: avg };
+    });
+    let ratePerWk = null;
+    if (trendPts.length >= 2) {
+      const first = trendPts[Math.max(0, trendPts.length - 8)];
+      const last = trendPts[trendPts.length - 1];
+      const days = Math.max(1, (new Date(last.date) - new Date(first.date)) / 86400000);
+      ratePerWk = ((last.trend - first.trend) / days) * 7;
+    }
+    return { points: trendPts, ratePerWk };
+  }
+
+  function computeInsights() {
+    const realLogs = state.dailyLogs.filter((l) => !l.isBaseline);
+    const logs = realLogs.length >= 2 ? realLogs : state.dailyLogs;
+    const chips = [];
+    const details = [];
+
+    // 1. Meal timing / cutoff vs reflux
+    const earlyRef = [], lateRef = [];
+    logs.forEach((l) => {
+      if (!l.reflux) return;
+      const din = l.meals && l.meals.dinner;
+      if (!din) return;
+      const hasCutoff = Array.isArray(din.items) && din.items.some((id) => id.toLowerCase().includes('cutoff'));
+      const isEarlyTime = din.time && din.time <= '19:00';
+      if (hasCutoff || isEarlyTime) earlyRef.push(Number(l.reflux));
+      else if (din.time) lateRef.push(Number(l.reflux));
+    });
+    if (earlyRef.length && lateRef.length) {
+      const eAvg = (earlyRef.reduce((a, b) => a + b, 0) / earlyRef.length).toFixed(1);
+      const lAvg = (lateRef.reduce((a, b) => a + b, 0) / lateRef.length).toFixed(1);
+      const msg = `Early dinner reflux avg: ${eAvg}/5 vs later: ${lAvg}/5`;
+      chips.push(msg);
+      details.push({ title: 'Evening Cutoff vs Reflux', body: `${msg} (${earlyRef.length} early vs ${lateRef.length} later nights).` });
+    }
+
+    // 2. Sleep >= 7.5h vs Energy & Signal
+    const goodSlp = logs.filter((l) => l.sleepHrs && Number(l.sleepHrs) >= 7.5);
+    const shortSlp = logs.filter((l) => l.sleepHrs && Number(l.sleepHrs) < 7.5);
+    if (goodSlp.length && shortSlp.length) {
+      const gE = (goodSlp.reduce((a, b) => a + (Number(b.energy) || 0), 0) / goodSlp.length).toFixed(1);
+      const sE = (shortSlp.reduce((a, b) => a + (Number(b.energy) || 0), 0) / shortSlp.length).toFixed(1);
+      const msg = `Sleep >=7.5h energy: ${gE}/10 vs <7.5h: ${sE}/10`;
+      chips.push(msg);
+      details.push({ title: 'Sleep vs Daytime Energy', body: msg });
+    }
+
+    // 3. Weekly Gym & Hydration
+    const wkStart = getMondayISO(todayISO());
+    const wkEnd = shiftISO(wkStart, 6);
+    const wkWo = state.workouts.filter((w) => !w.isBaseline && w.date >= wkStart && w.date <= wkEnd).length;
+    const recentWater = logs.slice(-7).map((l) => l.waterL).filter((v) => v != null);
+    const avgWater = recentWater.length ? (recentWater.reduce((a, b) => a + b, 0) / recentWater.length).toFixed(2) : null;
+    if (avgWater !== null) {
+      const goal = (config.targets && config.targets.waterL) || 2.8;
+      chips.push(`7d Hydration avg: ${avgWater}/${goal} L • Gym ${wkWo}/5`);
+      details.push({ title: 'Weekly Execution', body: `Averaging ${avgWater} L/day water across recent logs and ${wkWo}/5 workouts this week.` });
+    }
+
+    // 4. Rolling Weight Rate
+    const tr = calcRollingWeightTrend();
+    if (tr.ratePerWk !== null) {
+      const sign = tr.ratePerWk >= 0 ? '+' : '';
+      chips.push(`Weight pace: ${sign}${tr.ratePerWk.toFixed(2)} kg/wk`);
+      details.push({ title: 'Clean Gain Pace', body: `7-day rolling weight trend is ${sign}${tr.ratePerWk.toFixed(2)} kg/week (target ~+0.25 kg/week).` });
+    }
+
+    // 5. Dine-out reaction summary
+    const triggers = state.expenses.filter((ex) => ex.category === 'dine_out' && ex.reaction && ex.reaction !== 'Great' && ex.reaction !== 'Normal');
+    if (triggers.length) {
+      details.push({
+        title: 'Dine-Out Trigger Alerts',
+        body: triggers.slice(-4).map((t) => `${t.item} (${t.time || '--'}) -> ${t.reaction}`).join(' • ')
+      });
+    }
+
+    if (!chips.length) {
+      chips.push('Log 2+ days to unlock personalized timing, reflux, sleep & weight pace insights.');
+    }
+    return { chips, details };
+  }
+
+  /* ---------------- Daily Drafts & Form Serialization ---------------- */
 
   function readDailyFormData() {
     const date = document.getElementById('dailyDate').value || todayISO();
@@ -373,10 +596,7 @@
         const cb = document.getElementById('mealItem_' + m.id + '_' + it.id);
         if (cb && cb.checked) checked.push(it.id);
       });
-      const rec = {
-        time: timeEl ? timeEl.value : (m.defaultTime || ''),
-        items: checked
-      };
+      const rec = { time: timeEl ? timeEl.value : (m.defaultTime || ''), items: checked };
       if (m.hasDishSelect) {
         const dishEl = document.getElementById('mealDish_' + m.id);
         rec.dish = dishEl ? dishEl.value : '';
@@ -392,10 +612,7 @@
     (config.activities || []).forEach((act) => {
       const cb = document.getElementById('actDone_' + act.id);
       const tm = document.getElementById('actTime_' + act.id);
-      activities[act.id] = {
-        done: Boolean(cb && cb.checked),
-        time: tm ? tm.value : ''
-      };
+      activities[act.id] = { done: Boolean(cb && cb.checked), time: tm ? tm.value : '' };
     });
 
     const activePulse = document.querySelector('#pulsePills .seg-btn.active');
@@ -425,7 +642,30 @@
     };
   }
 
-  /* ---------------- Dynamic UI Builders from Private Config ---------------- */
+  function saveDraftForDate(entry) {
+    try {
+      localStorage.setItem(DRAFT_PREFIX + entry.date, JSON.stringify(entry));
+      document.getElementById('unsavedBadge').classList.remove('hidden');
+    } catch (e) {}
+  }
+
+  function clearDraftForDate(dateStr) {
+    try {
+      localStorage.removeItem(DRAFT_PREFIX + dateStr);
+      document.getElementById('unsavedBadge').classList.add('hidden');
+    } catch (e) {}
+  }
+
+  function loadDraftForDate(dateStr) {
+    try {
+      const raw = localStorage.getItem(DRAFT_PREFIX + dateStr);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* ---------------- Dynamic UI Builder from Private Config ---------------- */
 
   function buildDailyStaticUI() {
     document.getElementById('hdrTitle').textContent = config.appTitle || 'Tracker';
@@ -449,10 +689,9 @@
         pulseWrap.querySelectorAll('.seg-btn').forEach((x) => x.classList.remove('active'));
         if (!wasActive) {
           b.classList.add('active');
-          if (!document.getElementById('inPulseTime').value) {
-            document.getElementById('inPulseTime').value = nowHHMM();
-          }
+          if (!document.getElementById('inPulseTime').value) document.getElementById('inPulseTime').value = nowHHMM();
         }
+        onDailyFieldTouched();
       });
       pulseWrap.appendChild(b);
     });
@@ -468,24 +707,26 @@
       b.addEventListener('click', () => {
         soloWrap.querySelectorAll('.seg-btn').forEach((x) => x.classList.remove('active'));
         b.classList.add('active');
-        if (opt !== '0' && !document.getElementById('inSoloTime').value) {
-          document.getElementById('inSoloTime').value = nowHHMM();
-        }
+        if (opt !== '0' && !document.getElementById('inSoloTime').value) document.getElementById('inSoloTime').value = nowHHMM();
+        onDailyFieldTouched();
       });
       soloWrap.appendChild(b);
     });
 
-    // Build Meal Breakdown Cards
+    // Collapsible Meal Breakdown Cards
     const mealContainer = document.getElementById('mealCardsContainer');
     mealContainer.innerHTML = '';
-    (config.meals || []).forEach((m) => {
+    (config.meals || []).forEach((m, idx) => {
+      if (expandedMeals.size === 0 && idx === 0) expandedMeals.add(m.id);
+      const isOpen = expandedMeals.has(m.id);
       const card = document.createElement('div');
-      card.className = 'card meal-card';
+      card.className = 'card meal-card' + (isOpen ? '' : ' is-collapsed');
+      card.id = 'mealCard_' + m.id;
 
       let presetsHtml = '';
       if (Array.isArray(m.presets) && m.presets.length) {
         presetsHtml = '<div class="meal-presets">' +
-          m.presets.map((pr, idx) => `<button type="button" class="chip-btn meal-preset" data-meal="${esc(m.id)}" data-preset="${idx}">${esc(pr.label)}</button>`).join('') +
+          m.presets.map((pr, pIdx) => `<button type="button" class="chip-btn meal-preset" data-meal="${esc(m.id)}" data-preset="${pIdx}">${esc(pr.label)}</button>`).join('') +
           `<button type="button" class="chip-btn meal-clear" data-meal="${esc(m.id)}">Clear</button>` +
           '</div>';
       }
@@ -501,53 +742,66 @@
       }
 
       const itemsHtml = (m.items || []).map((it) => {
-        const macroStr = it.kcal !== 0 || it.p !== 0
-          ? `${it.kcal > 0 ? it.kcal : it.kcal} kcal &bull; ${it.p}g P`
-          : 'Check';
+        const macroStr = it.kcal !== 0 || it.p !== 0 ? `${it.kcal} kcal • ${it.p}g P` : 'Check';
         return (
           `<label class="meal-item-row">` +
-          `<span class="meal-item-left">` +
-          `<input type="checkbox" class="meal-item-cb" data-meal="${esc(m.id)}" id="mealItem_${esc(m.id)}_${esc(it.id)}" />` +
-          `<span class="meal-item-title">${esc(it.label)}</span>` +
-          `</span>` +
-          `<span class="meal-item-macro">${macroStr}</span>` +
+            `<span class="meal-item-left">` +
+              `<input type="checkbox" class="meal-item-cb" data-meal="${esc(m.id)}" id="mealItem_${esc(m.id)}_${esc(it.id)}" />` +
+              `<span class="meal-item-title">${esc(it.label)}</span>` +
+            `</span>` +
+            `<span class="meal-item-macro">${macroStr}</span>` +
           `</label>`
         );
       }).join('');
 
       card.innerHTML =
-        `<div class="row-between">` +
-          `<div><h2>${esc(m.title)}</h2><div id="mealSub_${esc(m.id)}" class="muted tabular">0 kcal &bull; 0g P</div></div>` +
-          `<input id="mealTime_${esc(m.id)}" type="time" value="${esc(m.defaultTime || '')}" class="time-mini" />` +
+        `<div class="meal-header" data-toggle-meal="${esc(m.id)}">` +
+          `<div class="meal-head-left">` +
+            `<div class="meal-head-title">` +
+              `<strong>${esc(m.title)}</strong>` +
+              `<span id="mealCountBadge_${esc(m.id)}" class="tag neutral">0 checked</span>` +
+            `</div>` +
+            `<div id="mealSub_${esc(m.id)}" class="muted tabular">0 kcal &bull; 0g P</div>` +
+          `</div>` +
+          `<div class="row-wrap" style="flex-shrink:0;">` +
+            `<input id="mealTime_${esc(m.id)}" type="time" value="${esc(m.defaultTime || '')}" class="time-mini" />` +
+            `<span class="chevron">&#9660;</span>` +
+          `</div>` +
         `</div>` +
-        presetsHtml +
-        extraSelectHtml +
-        `<div class="stack-sm">${itemsHtml}</div>`;
+        `<div class="meal-body">${presetsHtml}${extraSelectHtml}<div class="stack-sm">${itemsHtml}</div></div>`;
+
+      const header = card.querySelector('.meal-header');
+      const timeInput = card.querySelector(`#mealTime_${m.id}`);
+      timeInput.addEventListener('click', (ev) => ev.stopPropagation());
+      timeInput.addEventListener('change', onDailyFieldTouched);
+
+      header.addEventListener('click', () => {
+        if (expandedMeals.has(m.id)) expandedMeals.delete(m.id);
+        else expandedMeals.add(m.id);
+        card.classList.toggle('is-collapsed', !expandedMeals.has(m.id));
+      });
 
       mealContainer.appendChild(card);
     });
 
-    // Meal Checkbox & Preset Listeners
-    mealContainer.querySelectorAll('.meal-item-cb').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        updateLiveDailyIndicators();
-      });
+    mealContainer.querySelectorAll('.meal-item-cb, select').forEach((el) => {
+      el.addEventListener('change', onDailyFieldTouched);
     });
 
     mealContainer.querySelectorAll('.meal-preset').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mealId = btn.dataset.meal;
-        const idx = parseInt(btn.dataset.preset, 10);
+        const pIdx = parseInt(btn.dataset.preset, 10);
         const mealDef = (config.meals || []).find((x) => x.id === mealId);
-        if (!mealDef || !mealDef.presets || !mealDef.presets[idx]) return;
-        const targetIds = new Set(mealDef.presets[idx].items || []);
+        if (!mealDef || !mealDef.presets || !mealDef.presets[pIdx]) return;
+        const targetIds = new Set(mealDef.presets[pIdx].items || []);
         (mealDef.items || []).forEach((it) => {
           const cb = document.getElementById(`mealItem_${mealId}_${it.id}`);
           if (cb) cb.checked = targetIds.has(it.id);
         });
         const tEl = document.getElementById(`mealTime_${mealId}`);
         if (tEl && !tEl.value && mealDef.defaultTime) tEl.value = mealDef.defaultTime;
-        updateLiveDailyIndicators();
+        onDailyFieldTouched();
       });
     });
 
@@ -560,11 +814,11 @@
           const cb = document.getElementById(`mealItem_${mealId}_${it.id}`);
           if (cb) cb.checked = false;
         });
-        updateLiveDailyIndicators();
+        onDailyFieldTouched();
       });
     });
 
-    // Activities Checklist with Time Pickers
+    // Activities Checklist
     const actContainer = document.getElementById('activitiesContainer');
     actContainer.innerHTML = '';
     (config.activities || []).forEach((act) => {
@@ -579,20 +833,18 @@
       const cb = row.querySelector('input[type="checkbox"]');
       const tm = row.querySelector('input[type="time"]');
       cb.addEventListener('change', () => {
-        if (cb.checked && !tm.value) {
-          tm.value = act.defaultTime || nowHHMM();
-        }
+        if (cb.checked && !tm.value) tm.value = act.defaultTime || nowHHMM();
+        onDailyFieldTouched();
       });
+      tm.addEventListener('change', onDailyFieldTouched);
       actContainer.appendChild(row);
     });
 
-    // Populate Budget Dropdowns from Private Config
+    // Budget Dropdowns
     const bud = config.budget || {};
-    const catSel = document.getElementById('expCategory');
-    catSel.innerHTML = (bud.categories || []).map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
-
-    const venSel = document.getElementById('expVendor');
-    venSel.innerHTML = (bud.vendors || ['Costco', 'Amazon', 'Grocery', 'Restaurant / Takeout', 'Other'])
+    document.getElementById('expCategory').innerHTML = (bud.categories || [])
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join('');
+    document.getElementById('expVendor').innerHTML = (bud.vendors || ['Costco', 'Amazon', 'Grocery', 'Restaurant / Takeout', 'Other'])
       .map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
 
     const reactWrap = document.getElementById('dineReactionPills');
@@ -612,46 +864,51 @@
       reactWrap.appendChild(b);
     });
 
-    // Populate Lift Selector from Private Workout Templates
+    // Lifts Dropdown
     const liftNames = new Set();
     const tpls = config.workoutTemplates || {};
     ['primer', 'expert_acc', 'expert_int'].forEach((ph) => {
       if (!tpls[ph]) return;
       Object.values(tpls[ph]).forEach((arr) => arr.forEach((ex) => liftNames.add(ex.name)));
     });
-    const liftSel = document.getElementById('chartLiftSelect');
-    liftSel.innerHTML = [...liftNames].map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    document.getElementById('chartLiftSelect').innerHTML = [...liftNames]
+      .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
   }
 
-  /* ---------------- Daily Load / Live Indicators ---------------- */
+  function onDailyFieldTouched() {
+    const draft = readDailyFormData();
+    saveDraftForDate(draft);
+    updateLiveDailyIndicators();
+  }
+
+  /* ---------------- Daily Form Load & Live Rings ---------------- */
 
   function loadDayIntoForm(dateStr) {
-    const found = state.dailyLogs.find((l) => l.date === dateStr);
-    document.getElementById('inWeight').value = found && found.weight ? found.weight : '';
-    document.getElementById('inWaist').value = found && found.waist ? found.waist : '';
-    document.getElementById('inSleepHrs').value = found && found.sleepHrs ? found.sleepHrs : (found ? '' : '7.5');
-    document.getElementById('inRhr').value = found && found.rhr ? found.rhr : '';
-    document.getElementById('inReflux').value = String((found && found.reflux) || 1);
-    const eng = (found && found.energy) || 6;
+    const draft = loadDraftForDate(dateStr);
+    const saved = state.dailyLogs.find((l) => l.date === dateStr);
+    const source = draft || saved;
+    document.getElementById('unsavedBadge').classList.toggle('hidden', !draft);
+
+    document.getElementById('inWeight').value = source && source.weight ? source.weight : '';
+    document.getElementById('inWaist').value = source && source.waist ? source.waist : '';
+    document.getElementById('inSleepHrs').value = source && source.sleepHrs ? source.sleepHrs : (source ? '' : '7.5');
+    document.getElementById('inRhr').value = source && source.rhr ? source.rhr : '';
+    document.getElementById('inReflux').value = String((source && source.reflux) || 1);
+    const eng = (source && source.energy) || 6;
     document.getElementById('inEnergy').value = String(eng);
     document.getElementById('lblEnergy').textContent = eng + ' / 10';
-    document.getElementById('inWaterL').value = found && found.waterL != null ? Number(found.waterL).toFixed(2) : '0.00';
-    document.getElementById('inDayNote').value = (found && found.note) || '';
+    document.getElementById('inWaterL').value = source && source.waterL != null ? Number(source.waterL).toFixed(2) : '0.00';
+    document.getElementById('inDayNote').value = (source && source.note) || '';
 
-    // Private markers
-    const pStatus = found && found.pulse ? found.pulse.status : '';
-    document.getElementById('inPulseTime').value = (found && found.pulse && found.pulse.time) || '';
-    document.querySelectorAll('#pulsePills .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.val === pStatus);
-    });
-    const sCount = found && found.solo && found.solo.count != null ? String(found.solo.count) : '0';
-    document.getElementById('inSoloTime').value = (found && found.solo && found.solo.time) || '';
-    document.querySelectorAll('#soloPills .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.val === sCount);
-    });
+    const pStatus = source && source.pulse ? source.pulse.status : '';
+    document.getElementById('inPulseTime').value = (source && source.pulse && source.pulse.time) || '';
+    document.querySelectorAll('#pulsePills .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === pStatus));
 
-    // Meals
-    const mealsData = (found && found.meals) || {};
+    const sCount = source && source.solo && source.solo.count != null ? String(source.solo.count) : '0';
+    document.getElementById('inSoloTime').value = (source && source.solo && source.solo.time) || '';
+    document.querySelectorAll('#soloPills .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === sCount));
+
+    const mealsData = (source && source.meals) || {};
     (config.meals || []).forEach((m) => {
       const mData = mealsData[m.id] || {};
       const tEl = document.getElementById('mealTime_' + m.id);
@@ -671,8 +928,7 @@
       }
     });
 
-    // Activities
-    const actsData = (found && found.activities) || {};
+    const actsData = (source && source.activities) || {};
     (config.activities || []).forEach((act) => {
       const aData = actsData[act.id] || {};
       const cb = document.getElementById('actDone_' + act.id);
@@ -688,45 +944,49 @@
     const draft = readDailyFormData();
     const targets = config.targets || { startWeightKg: 82, goalWeightKg: 90, waterL: 2.8, kcalTarget: 2800 };
 
-    // Meal subtotals
     (config.meals || []).forEach((m) => {
       const sub = calcMealMacros(m, draft.meals[m.id]);
       const el = document.getElementById('mealSub_' + m.id);
       if (el) el.textContent = `${sub.kcal} kcal • ${sub.p}g P • ${sub.f}g F • ${sub.c}g C`;
+      const badge = document.getElementById('mealCountBadge_' + m.id);
+      if (badge) {
+        badge.textContent = `${sub.checkedCount} checked`;
+        badge.className = 'tag ' + (sub.checkedCount > 0 ? '' : 'neutral');
+      }
     });
 
     const tot = calcAllDayMacros(draft);
     document.getElementById('kpiKcal').textContent = tot.kcal.toLocaleString() + ' kcal';
     document.getElementById('kpiMacroSub').textContent = `${tot.p}g P • ${tot.f}g F • ${tot.c}g C • ${tot.fib}g Fib`;
-    const kcalPct = ((tot.kcal / (targets.kcalTarget || 2800)) * 100);
-    document.getElementById('ringKcal').innerHTML = ringSVG(kcalPct, 'var(--primary)');
+    const kcalPct = (tot.kcal / (targets.kcalTarget || 2800)) * 100;
 
-    // Water
     const wL = draft.waterL || 0;
     const goalL = targets.waterL || 2.8;
     const waterPct = (wL / goalL) * 100;
-    document.getElementById('kpiWater').textContent = wL.toFixed(2) + ' L';
-    document.getElementById('kpiWaterSub').textContent = `Target ${goalL.toFixed(1)} L`;
-    document.getElementById('ringWater').innerHTML = ringSVG(waterPct, 'var(--accent)');
+    renderWaterBottle(wL, goalL);
     document.getElementById('lblWaterBar').textContent = `${wL.toFixed(2)} / ${goalL.toFixed(2)} L`;
     document.getElementById('waterBarFill').style.width = Math.min(100, waterPct).toFixed(0) + '%';
+
+    const actsList = config.activities || [];
+    const doneActs = actsList.filter((a) => draft.activities[a.id] && draft.activities[a.id].done).length;
+    const habitPct = actsList.length ? (doneActs / actsList.length) * 100 : 0;
+
+    renderConcentricRings(kcalPct, waterPct, habitPct);
   }
 
-  function refreshTopKPIs() {
+  function refreshTopHero() {
     const targets = config.targets || { startWeightKg: 82, goalWeightKg: 90, waterL: 2.8 };
     const logs = [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date));
     const latest = logs[logs.length - 1] || {};
     const curW = Number(latest.weight) || targets.startWeightKg;
     const curWaist = Number(latest.waist) || 32.0;
 
-    document.getElementById('kpiWeightLbl').textContent = `Weight -> ${targets.goalWeightKg} kg`;
+    const tr = calcRollingWeightTrend();
+    const rateTxt = tr.ratePerWk !== null ? `${tr.ratePerWk >= 0 ? '+' : ''}${tr.ratePerWk.toFixed(2)} kg/wk` : 'Need 2d+';
+    document.getElementById('kpiWeightLbl').textContent = `Weight (${targets.startWeightKg}->${targets.goalWeightKg} kg)`;
     document.getElementById('kpiWeight').textContent = curW.toFixed(1) + ' kg';
-    document.getElementById('kpiWaist').textContent = `${curWaist.toFixed(1)}" waist • RHR ${latest.rhr || '--'}`;
-    const span = Math.max(1, targets.goalWeightKg - targets.startWeightKg);
-    const wPct = Math.max(4, Math.min(100, ((curW - targets.startWeightKg) / span) * 100));
-    document.getElementById('ringWeight').innerHTML = ringSVG(wPct, 'var(--indigo)');
+    document.getElementById('kpiTrendSub').textContent = `Trend ${rateTxt} • ${curWaist.toFixed(1)}"`;
 
-    // Phase Badge
     const now = todayISO();
     const rules = config.phaseRules || [];
     let phaseLabel = config.defaultPhaseLabel || 'Active';
@@ -735,68 +995,172 @@
     }
     document.getElementById('phaseBadge').textContent = phaseLabel;
 
-    // Weekly Budget & Consistency KPI
-    const wkStart = getMondayISO(todayISO());
+    const wkStart = getMondayISO(now);
     const wkEnd = shiftISO(wkStart, 6);
     const wkSpend = state.expenses
       .filter((ex) => ex.date >= wkStart && ex.date <= wkEnd)
       .reduce((acc, ex) => acc + (Number(ex.price) || 0), 0);
     const realLogs = logs.filter((l) => !l.isBaseline).slice(-7);
     const sleepDays = realLogs.filter((l) => l.activities && l.activities.wakeOnTime && l.activities.wakeOnTime.done).length;
-    const realWo = state.workouts.filter((w) => !w.isBaseline).slice(-7).length;
+    const wkWo = state.workouts.filter((w) => !w.isBaseline && w.date >= wkStart && w.date <= wkEnd).length;
     document.getElementById('kpiWeekSpend').textContent = '$' + wkSpend.toFixed(2);
-    document.getElementById('kpiConsistency').textContent = `${sleepDays}/7 sleep • ${realWo} workouts`;
-    document.getElementById('ringConsistency').innerHTML = ringSVG((sleepDays / 7) * 100, 'var(--amber)');
+    document.getElementById('kpiConsistency').textContent = `${sleepDays}/7 sleep • ${wkWo}/5 gym`;
+
+    // Smart Insights Strip
+    const { chips, details } = computeInsights();
+    const strip = document.getElementById('smartInsights');
+    strip.innerHTML = chips.map((c) => `<span class="insight-chip">${esc(c)}</span>`).join('');
+    strip.classList.remove('hidden');
+
+    const patEl = document.getElementById('patternCard');
+    if (patEl) {
+      patEl.innerHTML = details.length
+        ? details.map((d) => `<div class="subcard"><strong>${esc(d.title)}</strong><div class="muted" style="margin-top:2px;">${esc(d.body)}</div></div>`).join('')
+        : '<div class="muted">Log 2+ days of meals, sleep, and workouts to reveal automatic personal trends.</div>';
+    }
 
     updateLiveDailyIndicators();
   }
 
-  /* ---------------- Workout Tab ---------------- */
+  /* ---------------- Hevy-Style Workout Logger (Set Checks + Auto Rest + Live PRs) ---------------- */
 
-  function findLastExerciseSets(exName) {
+  function getHistoricalBest(exName, excludeDate) {
+    let bestW = 0;
+    let best1RM = 0;
+    state.workouts.forEach((w) => {
+      if (w.date === excludeDate) return;
+      const m = (w.exercises || []).find((e) => e.name === exName);
+      if (!m || !Array.isArray(m.sets)) return;
+      m.sets.forEach((s) => {
+        const wNum = Number(s.w) || 0;
+        const rNum = Number(s.r) || 0;
+        if (wNum > bestW) bestW = wNum;
+        const e1 = wNum * (1 + rNum / 30);
+        if (e1 > best1RM) best1RM = e1;
+      });
+    });
+    return { bestW, best1RM };
+  }
+
+  function findLastExerciseSets(exName, exactDate, exactDay) {
+    const exactWo = state.workouts.find((w) => w.date === exactDate && w.day === exactDay);
+    if (exactWo) {
+      const m = (exactWo.exercises || []).find((e) => e.name === exName);
+      if (m && Array.isArray(m.sets) && m.sets.length) return { sets: m.sets, fromExact: true };
+    }
     const sorted = [...state.workouts].sort((a, b) => b.date.localeCompare(a.date));
     for (const w of sorted) {
       const m = (w.exercises || []).find((e) => e.name === exName);
-      if (m && Array.isArray(m.sets) && m.sets.length) return m.sets;
+      if (m && Array.isArray(m.sets) && m.sets.length) return { sets: m.sets, fromExact: false };
     }
     return null;
+  }
+
+  function updateWorkoutSessionStats() {
+    const phase = document.getElementById('woPhase').value;
+    const day = document.getElementById('woDay').value;
+    const woDate = document.getElementById('woDate').value || todayISO();
+    const tpls = config.workoutTemplates || {};
+    const list = day.startsWith('Travel') ? (tpls[day] || []) : ((tpls[phase] && tpls[phase][day]) || []);
+
+    let totalSets = 0, doneSets = 0, volume = 0;
+    list.forEach((ex, idx) => {
+      const hist = getHistoricalBest(ex.name, woDate);
+      let isPR = false;
+      for (let s = 0; s < ex.sets; s++) {
+        totalSets += 1;
+        const wEl = document.querySelector(`.wo-input[data-ex="${idx}"][data-set="${s}"][data-field="w"]`);
+        const rEl = document.querySelector(`.wo-input[data-ex="${idx}"][data-set="${s}"][data-field="r"]`);
+        const row = document.querySelector(`.wo-set-row[data-ex="${idx}"][data-set="${s}"]`);
+        const w = parseFloat(wEl && wEl.value) || 0;
+        const r = parseInt(rEl && rEl.value, 10) || 0;
+        const done = Boolean(row && row.classList.contains('is-done'));
+        if (done) {
+          doneSets += 1;
+          volume += w * r;
+          const e1 = w * (1 + r / 30);
+          if (hist.bestW > 0 && w > 0 && (w > hist.bestW || e1 > hist.best1RM + 0.5)) {
+            isPR = true;
+          }
+        }
+      }
+      const prTag = document.getElementById('woPr_' + idx);
+      if (prTag) prTag.classList.toggle('hidden', !isPR);
+    });
+
+    document.getElementById('woSessionStats').textContent = `${doneSets}/${totalSets} sets • ${Math.round(volume).toLocaleString()} lb vol`;
   }
 
   function renderWorkoutForm() {
     const tpls = config.workoutTemplates || {};
     const phase = document.getElementById('woPhase').value;
     const day = document.getElementById('woDay').value;
-    const list = day.startsWith('Travel')
-      ? (tpls[day] || [])
-      : ((tpls[phase] && tpls[phase][day]) || []);
+    const woDate = document.getElementById('woDate').value || todayISO();
+    const list = day.startsWith('Travel') ? (tpls[day] || []) : ((tpls[phase] && tpls[phase][day]) || []);
     const container = document.getElementById('woExercises');
     container.innerHTML = '';
 
-    list.forEach((ex, idx) => {
-      const prev = findLastExerciseSets(ex.name);
-      const prevTxt = prev ? 'Last: ' + prev.map((s) => `${s.w}lb x ${s.r}`).join(' | ') : 'First logged session';
+    const exactWo = state.workouts.find((w) => w.date === woDate && w.day === day);
+    if (exactWo) {
+      document.getElementById('woTime').value = exactWo.time || '06:30';
+      document.getElementById('woWarmup').checked = Boolean(exactWo.warmup);
+      document.getElementById('woPelvic').checked = Boolean(exactWo.pelvic);
+      document.getElementById('woCardioMin').value = exactWo.cardioMin != null ? exactWo.cardioMin : 10;
+    }
 
-      let setsHtml = '';
+    list.forEach((ex, idx) => {
+      const found = findLastExerciseSets(ex.name, woDate, day);
+      const prev = found ? found.sets : null;
+      const prevTxt = prev ? (found.fromExact ? 'Logged today' : 'Last: ' + prev.map((s) => `${s.w}lb×${s.r}`).join(' | ')) : 'First logged session';
+
+      let rowsHtml = '';
       for (let s = 0; s < ex.sets; s++) {
         const defW = prev && prev[s] ? prev[s].w : (prev && prev[0] ? prev[0].w : '');
         const defR = prev && prev[s] ? prev[s].r : '';
-        setsHtml +=
-          `<div class="wo-set">` +
-            `<span class="muted">S${s + 1}</span>` +
+        const isDone = Boolean(found && found.fromExact && prev[s] && prev[s].done);
+        rowsHtml +=
+          `<div class="wo-set-row ${isDone ? 'is-done' : ''}" data-ex="${idx}" data-set="${s}">` +
+            `<span class="muted" style="font-weight:700;">S${s + 1}</span>` +
             `<input type="number" step="2.5" inputmode="decimal" data-ex="${idx}" data-set="${s}" data-field="w" value="${esc(defW)}" placeholder="lb" class="wo-input tabular" />` +
-            `<span class="muted">&times;</span>` +
+            `<span class="muted" style="text-align:center;">&times;</span>` +
             `<input type="number" inputmode="numeric" data-ex="${idx}" data-set="${s}" data-field="r" value="${esc(defR)}" placeholder="reps" class="wo-input tabular" />` +
+            `<button type="button" class="set-check-btn" data-ex="${idx}" data-set="${s}" title="Mark set done">${isDone ? '&#10003;' : '&#10003;'}</button>` +
           `</div>`;
       }
 
       const card = document.createElement('div');
       card.className = 'subcard';
       card.innerHTML =
-        `<div style="font-weight:700;font-size:13px;">${idx + 1}. ${esc(ex.name)}</div>` +
-        `<div class="muted">Target: ${esc(ex.target)} &bull; <strong style="color:var(--accent);">${esc(prevTxt)}</strong></div>` +
-        `<div class="wo-sets">${setsHtml}</div>`;
+        `<div class="row-between">` +
+          `<div>` +
+            `<div class="row-wrap"><strong style="font-size:13px;">${idx + 1}. ${esc(ex.name)}</strong><span id="woPr_${idx}" class="tag pr hidden">PR!</span></div>` +
+            `<div class="muted">Target: ${esc(ex.target)} &bull; <strong style="color:var(--accent);">${esc(prevTxt)}</strong></div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="wo-set-list">${rowsHtml}</div>`;
       container.appendChild(card);
     });
+
+    container.querySelectorAll('.wo-input').forEach((inp) => {
+      inp.addEventListener('change', updateWorkoutSessionStats);
+    });
+
+    container.querySelectorAll('.set-check-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ex = btn.dataset.ex;
+        const s = btn.dataset.set;
+        const row = container.querySelector(`.wo-set-row[data-ex="${ex}"][data-set="${s}"]`);
+        const nowDone = !row.classList.contains('is-done');
+        row.classList.toggle('is-done', nowDone);
+        updateWorkoutSessionStats();
+        if (nowDone) {
+          const autoSec = parseInt(document.getElementById('autoRestSec').value, 10) || 0;
+          if (autoSec > 0) startRestTimer(autoSec);
+        }
+      });
+    });
+
+    updateWorkoutSessionStats();
   }
 
   /* ---------------- Budget Module ---------------- */
@@ -844,7 +1208,6 @@
     document.getElementById('budMoTotalSub').textContent = `Amazon $${moAmazon.toFixed(0)} • Costco $${moCostco.toFixed(0)} | Month All: $${moAll.toFixed(2)}`;
     document.getElementById('budMoHeader').textContent = `${mon} • Total $${moAll.toFixed(2)}`;
 
-    // Monthly Category SVG Bars
     const rows = [
       { label: 'Breakfast+Snack', val: moCats.breakfast_snack, color: 'var(--accent)' },
       { label: 'Lunch+Dinner', val: moCats.lunch_dinner, color: 'var(--primary)' },
@@ -864,7 +1227,6 @@
     });
     document.getElementById('chartBudget').innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:290px;height:auto;">${barsSvg}</svg>`;
 
-    // Dine-out Feeling Digest
     const dineLogs = state.expenses.filter((e) => e.category === 'dine_out' && e.date && e.date.startsWith(mon));
     const digestEl = document.getElementById('dineDigest');
     if (!dineLogs.length) {
@@ -875,10 +1237,9 @@
         `<strong>${dineLogs.length} dine-out(s) in ${esc(mon)}:</strong> ` +
         (triggers.length
           ? `${triggers.length} caused reactions (${triggers.map((t) => `${esc(t.item)} @ ${esc(t.time || '--')} -> ${esc(t.reaction)}`).join('; ')})`
-          : 'All digested cleanly (Great/Normal)! Look good.');
+          : 'All digested cleanly (Great/Normal)!');
     }
 
-    // Expense Ledger
     const sorted = [...state.expenses].sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')));
     document.getElementById('expCount').textContent = `${sorted.length} entries`;
     const listEl = document.getElementById('expenseList');
@@ -915,16 +1276,129 @@
       btn.addEventListener('click', async () => {
         if (!confirm('Delete this expense entry?')) return;
         const id = btn.dataset.id;
-        await commitState((st) => {
-          st.expenses = (st.expenses || []).filter((x) => x.id !== id);
-        }, `Remove expense ${id}`);
+        await queueAndSyncOp('deleteExpense', id, `Remove expense ${id}`);
         renderAll();
-        showToast('Expense removed');
+        showToast('Expense deleted');
       });
     });
   }
 
-  /* ---------------- SVG Charts Tab ---------------- */
+  /* ---------------- Charts & 12-Week Consistency Heatmap ---------------- */
+
+  function renderConsistencyHeatmap() {
+    const el = document.getElementById('heatmapContainer');
+    const today = todayISO();
+    const curMon = getMondayISO(today);
+    const startMon = shiftISO(curMon, -11 * 7); // 12 weeks ending current week
+
+    const dayMap = {};
+    state.dailyLogs.forEach((l) => { dayMap[l.date] = l; });
+    const woSet = new Set(state.workouts.filter((w) => !w.isBaseline).map((w) => w.date));
+
+    const cell = 15, gap = 4, padL = 28, padT = 18;
+    const W = padL + 12 * (cell + gap) + 8;
+    const H = padT + 7 * (cell + gap) + 8;
+    const dayLabels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+    let svg = '';
+    dayLabels.forEach((dl, r) => {
+      if (r % 2 === 0) svg += `<text x="6" y="${padT + r * (cell + gap) + 11}" font-size="10" fill="var(--muted)">${dl}</text>`;
+    });
+
+    const colors = ['var(--border-subtle)', 'rgba(13,148,136,0.3)', 'rgba(13,148,136,0.65)', 'var(--accent)'];
+
+    for (let c = 0; c < 12; c++) {
+      const colDate = shiftISO(startMon, c * 7);
+      if (c === 0 || colDate.slice(8) <= '07') {
+        svg += `<text x="${padL + c * (cell + gap)}" y="11" font-size="10" fill="var(--muted)">${colDate.slice(5, 7)}/${colDate.slice(8)}</text>`;
+      }
+      for (let r = 0; r < 7; r++) {
+        const dStr = shiftISO(colDate, r);
+        if (dStr > today) continue;
+        const dLog = dayMap[dStr];
+        const hasWo = woSet.has(dStr);
+        let score = 0;
+        let detail = `${dStr}: No logs yet`;
+        if (dLog) {
+          const m = calcAllDayMacros(dLog);
+          const water = Number(dLog.waterL) || 0;
+          score = 1;
+          if (m.kcal >= 1800 && water >= 2.0) score = 2;
+          if (hasWo || (m.kcal >= 2200 && water >= 2.5)) score = hasWo ? 3 : 2;
+          detail = `${dStr} • ${m.kcal} kcal • ${water.toFixed(1)}L${hasWo ? ' • Gym ✓' : ''}`;
+        } else if (hasWo) {
+          score = 2;
+          detail = `${dStr} • Gym ✓`;
+        }
+        const x = padL + c * (cell + gap);
+        const y = padT + r * (cell + gap);
+        svg += `<rect class="hm-tile" data-detail="${esc(detail)}" x="${x}" y="${y}" width="${cell}" height="${cell}" rx="3.5" fill="${colors[score]}" style="cursor:pointer;" />`;
+      }
+    }
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:480px;height:auto;">${svg}</svg>`;
+    el.querySelectorAll('.hm-tile').forEach((tile) => {
+      tile.addEventListener('click', () => {
+        const det = document.getElementById('heatmapDetail');
+        det.textContent = tile.dataset.detail;
+        det.className = 'tag';
+      });
+    });
+  }
+
+  function renderWeightTrendChart() {
+    const el = document.getElementById('chartWeight');
+    const targets = config.targets || { startWeightKg: 82, goalWeightKg: 90 };
+    document.getElementById('chartWeightGoal').textContent = `${targets.startWeightKg} -> ${targets.goalWeightKg} kg`;
+
+    const tr = calcRollingWeightTrend().points.slice(-18);
+    if (!tr.length) {
+      el.innerHTML = '<div class="muted" style="padding:28px 0;text-align:center;">Log weight entries to track your rolling trend.</div>';
+      return;
+    }
+
+    const allY = tr.flatMap((p) => [p.raw, p.trend]);
+    const minY = Math.floor(Math.min(targets.startWeightKg - 2, ...allY) - 1);
+    const maxY = Math.ceil(Math.max(targets.goalWeightKg, ...allY) + 1);
+    const span = Math.max(1, maxY - minY);
+    const W = 500, H = 200, padL = 44, padR = 14, padT = 18, padB = 28;
+    const pW = W - padL - padR, pH = H - padT - padB;
+
+    let grid = '';
+    for (let i = 0; i <= 4; i++) {
+      const yVal = minY + (span * i) / 4;
+      const yPx = padT + pH - (pH * i) / 4;
+      grid += `<line x1="${padL}" y1="${yPx}" x2="${W - padR}" y2="${yPx}" stroke="var(--border-subtle)" stroke-dasharray="3,3" />`;
+      grid += `<text x="${padL - 6}" y="${yPx + 4}" text-anchor="end" fill="var(--muted)" font-size="11">${yVal.toFixed(0)}kg</text>`;
+    }
+
+    const rawCoords = tr.map((pt, idx) => ({
+      x: tr.length === 1 ? padL + pW / 2 : padL + (pW * idx) / (tr.length - 1),
+      yRaw: padT + pH - ((pt.raw - minY) / span) * pH,
+      yTr: padT + pH - ((pt.trend - minY) / span) * pH,
+      label: pt.label
+    }));
+
+    let paths = '';
+    if (rawCoords.length > 1) {
+      const dRaw = rawCoords.map((c, i) => (i === 0 ? 'M ' : 'L ') + c.x.toFixed(1) + ' ' + c.yRaw.toFixed(1)).join(' ');
+      paths += `<path d="${dRaw}" fill="none" stroke="var(--muted)" stroke-opacity="0.4" stroke-width="1.5" stroke-dasharray="3,3" />`;
+      const dTr = rawCoords.map((c, i) => (i === 0 ? 'M ' : 'L ') + c.x.toFixed(1) + ' ' + c.yTr.toFixed(1)).join(' ');
+      paths += `<path d="${dTr}" fill="none" stroke="var(--indigo)" stroke-width="3" stroke-linecap="round" />`;
+    }
+    rawCoords.forEach((c, idx) => {
+      paths += `<circle cx="${c.x.toFixed(1)}" cy="${c.yRaw.toFixed(1)}" r="3" fill="var(--muted)" fill-opacity="0.65" />`;
+      paths += `<circle cx="${c.x.toFixed(1)}" cy="${c.yTr.toFixed(1)}" r="3.8" fill="var(--indigo)" />`;
+      if (idx === 0 || idx === rawCoords.length - 1 || rawCoords.length <= 6) {
+        paths += `<text x="${c.x.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(c.label)}</text>`;
+      }
+    });
+
+    const legend =
+      '<div style="margin-bottom:4px;font-size:11px;">' +
+      '<span style="margin-right:12px;"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--indigo);margin-right:4px;"></span>7d Trend</span>' +
+      '<span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--muted);opacity:0.6;margin-right:4px;"></span>Daily Scale</span>' +
+      '</div>';
+    el.innerHTML = legend + `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:290px;height:auto;">${grid}${paths}</svg>`;
+  }
 
   function drawLineSVG(containerId, seriesList, suffix, minFixed, maxFixed) {
     const el = document.getElementById(containerId);
@@ -1007,13 +1481,10 @@
   }
 
   function renderCharts() {
-    const targets = config.targets || { startWeightKg: 82, goalWeightKg: 90 };
-    document.getElementById('chartWeightGoal').textContent = `${targets.startWeightKg} -> ${targets.goalWeightKg} kg`;
+    renderConsistencyHeatmap();
+    renderWeightTrendChart();
 
     const logs = [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date)).slice(-14);
-    const wPts = logs.filter((l) => l.weight).map((l) => ({ label: l.date.slice(5), y: Number(l.weight) }));
-    drawLineSVG('chartWeight', [{ name: 'Weight (kg)', color: 'var(--indigo)', points: wPts }], 'kg', targets.startWeightKg - 4, targets.goalWeightKg + 2);
-
     renderWaterChart(logs);
 
     const ePts = logs.filter((l) => l.energy).map((l) => ({ label: l.date.slice(5), y: Number(l.energy) }));
@@ -1043,7 +1514,7 @@
     drawLineSVG('chartLift', [{ name: liftName + ' (Top lb)', color: 'var(--primary)', points: liftPts }], 'lb', null, null);
   }
 
-  /* ---------------- Clinic & Logs Tab ---------------- */
+  /* ---------------- Clinic Checklist & Logs ---------------- */
 
   function renderClinicAndLogs() {
     const cEl = document.getElementById('clinicList');
@@ -1062,10 +1533,7 @@
         `</div>`;
       row.querySelector('input').addEventListener('change', async (e) => {
         const val = e.target.checked;
-        await commitState((st) => {
-          st.clinic = st.clinic || {};
-          st.clinic[item.id] = val;
-        }, `Update checklist ${item.id}`);
+        await queueAndSyncOp('setClinic', { id: item.id, val }, `Checklist ${item.id}=${val}`);
         showToast('Checklist synced');
       });
       cEl.appendChild(row);
@@ -1101,11 +1569,11 @@
     ).join('');
   }
 
-  /* ---------------- Render Orchestration & Listeners ---------------- */
+  /* ---------------- Orchestration & Events ---------------- */
 
   function renderAll() {
     loadDayIntoForm(document.getElementById('dailyDate').value || todayISO());
-    refreshTopKPIs();
+    refreshTopHero();
     renderWorkoutForm();
     refreshBudgetUI();
     renderCharts();
@@ -1125,7 +1593,6 @@
     document.getElementById('expTime').value = nowHHMM();
     document.getElementById('budgetMonth').value = today.slice(0, 7);
 
-    // Auto-select current training phase & weekday (Mon-Fri)
     const dowNames = ['Mon', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Mon'];
     const dow = dowNames[new Date().getDay()];
     const woDayEl = document.getElementById('woDay');
@@ -1138,14 +1605,10 @@
     }
 
     renderAll();
-
-    if (fromSaved) {
-      // Non-blocking background sync after immediate cached UI boot if already cached, else already loaded
-      showToast('Synced & ready');
-    }
+    if (fromSaved && !pendingOps.length) showToast('Ready & synced');
   }
 
-  // Tab Navigation
+  // Tabs
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
@@ -1161,7 +1624,23 @@
     });
   });
 
-  // Daily Date Navigation
+  // Meal Expand/Collapse All
+  document.getElementById('btnExpandMeals').addEventListener('click', () => {
+    (config.meals || []).forEach((m) => {
+      expandedMeals.add(m.id);
+      const card = document.getElementById('mealCard_' + m.id);
+      if (card) card.classList.remove('is-collapsed');
+    });
+  });
+  document.getElementById('btnCollapseMeals').addEventListener('click', () => {
+    expandedMeals.clear();
+    (config.meals || []).forEach((m) => {
+      const card = document.getElementById('mealCard_' + m.id);
+      if (card) card.classList.add('is-collapsed');
+    });
+  });
+
+  // Date Nav & Field Touch Auto-Draft
   document.getElementById('dailyDate').addEventListener('change', (e) => loadDayIntoForm(e.target.value));
   document.getElementById('btnDayPrev').addEventListener('click', () => {
     const el = document.getElementById('dailyDate');
@@ -1179,24 +1658,25 @@
     loadDayIntoForm(el.value);
   });
 
+  ['inWeight', 'inWaist', 'inSleepHrs', 'inRhr', 'inReflux', 'inPulseTime', 'inSoloTime', 'inDayNote'].forEach((id) => {
+    document.getElementById(id).addEventListener('change', onDailyFieldTouched);
+  });
   document.getElementById('inEnergy').addEventListener('input', (e) => {
     document.getElementById('lblEnergy').textContent = e.target.value + ' / 10';
+    onDailyFieldTouched();
   });
 
-  // Quick Water Controls (updates live + debounced GitHub sync so kitchen taps stick!)
+  // Water quick taps + debounced sync
   function queueWaterSave() {
-    updateLiveDailyIndicators();
+    onDailyFieldTouched();
     clearTimeout(waterSyncTimer);
     waterSyncTimer = setTimeout(async () => {
       const entry = readDailyFormData();
-      const ok = await commitState((st) => {
-        st.dailyLogs = (st.dailyLogs || []).filter((l) => l.date !== entry.date);
-        st.dailyLogs.push(entry);
-      }, `Update hydration ${entry.date} (${entry.waterL}L)`);
-      if (ok) {
-        refreshTopKPIs();
-        showToast(`Water synced: ${entry.waterL.toFixed(2)} L`);
-      }
+      const ok = await queueAndSyncOp('upsertDay', entry, `Update hydration ${entry.date} (${entry.waterL}L)`);
+      clearDraftForDate(entry.date);
+      refreshTopHero();
+      renderCharts();
+      showToast(ok ? `Water synced: ${entry.waterL.toFixed(2)} L` : `Water cached offline (${entry.waterL.toFixed(2)} L)`, !ok);
     }, 1000);
   }
 
@@ -1205,12 +1685,10 @@
       const delta = parseFloat(btn.dataset.delta) || 0;
       const el = document.getElementById('inWaterL');
       const cur = parseFloat(el.value) || 0;
-      const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
-      el.value = next.toFixed(2);
+      el.value = Math.max(0, Math.round((cur + delta) * 100) / 100).toFixed(2);
       queueWaterSave();
     });
   });
-
   document.getElementById('inWaterL').addEventListener('change', queueWaterSave);
 
   async function saveDayHandler() {
@@ -1222,31 +1700,31 @@
     btnBot.disabled = true;
     btnBot.textContent = 'Syncing to GitHub...';
 
-    const ok = await commitState((st) => {
-      st.dailyLogs = (st.dailyLogs || []).filter((l) => l.date !== entry.date);
-      st.dailyLogs.push(entry);
-    }, `Log day ${entry.date}`);
+    const ok = await queueAndSyncOp('upsertDay', entry, `Log day ${entry.date}`);
+    clearDraftForDate(entry.date);
 
     btnTop.disabled = false;
     btnBot.disabled = false;
     btnBot.textContent = 'Save & Sync Day to GitHub';
 
-    refreshTopKPIs();
+    refreshTopHero();
     renderCharts();
     renderClinicAndLogs();
-    if (ok) showToast(`Synced daily check-in for ${entry.date}`);
+    showToast(ok ? `Synced check-in for ${entry.date}` : `Queued offline for ${entry.date}`, !ok);
   }
 
   document.getElementById('btnSaveDayTop').addEventListener('click', saveDayHandler);
   document.getElementById('btnSaveDayBottom').addEventListener('click', saveDayHandler);
 
-  // Workout Save & Timer
+  // Workout Save + Rest Timer
   document.getElementById('woPhase').addEventListener('change', renderWorkoutForm);
   document.getElementById('woDay').addEventListener('change', renderWorkoutForm);
+  document.getElementById('woDate').addEventListener('change', renderWorkoutForm);
   document.getElementById('chartLiftSelect').addEventListener('change', renderCharts);
 
-  document.getElementById('btnSaveWorkout').addEventListener('click', async () => {
+  async function saveWorkoutHandler() {
     const btn = document.getElementById('btnSaveWorkout');
+    const btnTop = document.getElementById('btnSaveWorkoutTop');
     const date = document.getElementById('woDate').value || todayISO();
     const phase = document.getElementById('woPhase').value;
     const day = document.getElementById('woDay').value;
@@ -1257,9 +1735,11 @@
       for (let s = 0; s < ex.sets; s++) {
         const wEl = document.querySelector(`.wo-input[data-ex="${idx}"][data-set="${s}"][data-field="w"]`);
         const rEl = document.querySelector(`.wo-input[data-ex="${idx}"][data-set="${s}"][data-field="r"]`);
+        const row = document.querySelector(`.wo-set-row[data-ex="${idx}"][data-set="${s}"]`);
         const w = parseFloat(wEl && wEl.value) || 0;
         const r = parseInt(rEl && rEl.value, 10) || 0;
-        if (w > 0 || r > 0) sets.push({ w, r });
+        const done = Boolean(row && row.classList.contains('is-done'));
+        if (w > 0 || r > 0 || done) sets.push({ w, r, done });
       }
       return { name: ex.name, sets };
     });
@@ -1277,19 +1757,22 @@
     };
 
     btn.disabled = true;
+    btnTop.disabled = true;
     btn.textContent = 'Syncing...';
-    const ok = await commitState((st) => {
-      st.workouts = (st.workouts || []).filter((w) => !(w.date === date && w.day === day));
-      st.workouts.push(woEntry);
-    }, `Log ${day} workout (${date})`);
-
+    const ok = await queueAndSyncOp('upsertWorkout', woEntry, `Log ${day} workout (${date})`);
     btn.disabled = false;
+    btnTop.disabled = false;
     btn.textContent = 'Save & Sync Workout';
-    refreshTopKPIs();
+
+    refreshTopHero();
+    renderWorkoutForm();
     renderCharts();
     renderClinicAndLogs();
-    if (ok) showToast(`Synced ${day} workout for ${date}`);
-  });
+    showToast(ok ? `Synced ${day} workout for ${date}` : `Queued ${day} workout offline`, !ok);
+  }
+
+  document.getElementById('btnSaveWorkout').addEventListener('click', saveWorkoutHandler);
+  document.getElementById('btnSaveWorkoutTop').addEventListener('click', saveWorkoutHandler);
 
   function unlockAudio() {
     try {
@@ -1323,25 +1806,27 @@
     document.getElementById('timerDisplay').textContent = `${m}:${s}`;
   }
 
+  function startRestTimer(seconds) {
+    unlockAudio();
+    clearInterval(timerId);
+    remSec = seconds;
+    updateTimerDisplay();
+    timerId = setInterval(() => {
+      remSec -= 1;
+      if (remSec <= 0) {
+        clearInterval(timerId);
+        remSec = 0;
+        updateTimerDisplay();
+        beepDone();
+        showToast('Rest complete — start next set!');
+      } else {
+        updateTimerDisplay();
+      }
+    }, 1000);
+  }
+
   document.querySelectorAll('.timer-btn[data-sec]').forEach((b) => {
-    b.addEventListener('click', () => {
-      unlockAudio();
-      clearInterval(timerId);
-      remSec = parseInt(b.dataset.sec, 10);
-      updateTimerDisplay();
-      timerId = setInterval(() => {
-        remSec -= 1;
-        if (remSec <= 0) {
-          clearInterval(timerId);
-          remSec = 0;
-          updateTimerDisplay();
-          beepDone();
-          showToast('Rest complete — start next set!');
-        } else {
-          updateTimerDisplay();
-        }
-      }, 1000);
-    });
+    b.addEventListener('click', () => startRestTimer(parseInt(b.dataset.sec, 10)));
   });
 
   document.getElementById('timerStop').addEventListener('click', () => {
@@ -1350,7 +1835,7 @@
     updateTimerDisplay();
   });
 
-  // Budget Form Behavior
+  // Budget Form & Exports
   document.getElementById('expCategory').addEventListener('change', (e) => {
     const cat = e.target.value;
     const isDine = cat === 'dine_out';
@@ -1384,11 +1869,7 @@
 
     btn.disabled = true;
     btn.textContent = 'Syncing...';
-    const ok = await commitState((st) => {
-      st.expenses = st.expenses || [];
-      st.expenses.push(entry);
-    }, `Log expense $${entry.price.toFixed(2)} (${entry.item})`);
-
+    const ok = await queueAndSyncOp('upsertExpense', entry, `Expense $${entry.price.toFixed(2)} (${entry.item})`);
     btn.disabled = false;
     btn.textContent = 'Save & Sync Expense';
 
@@ -1396,13 +1877,40 @@
     document.getElementById('expPrice').value = '';
     document.getElementById('expFeelingNote').value = '';
     document.getElementById('expNote').value = '';
-    refreshTopKPIs();
+    refreshTopHero();
     refreshBudgetUI();
     renderClinicAndLogs();
-    if (ok) showToast(`Added $${entry.price.toFixed(2)} expense`);
+    showToast(ok ? `Added $${entry.price.toFixed(2)} expense` : `Queued $${entry.price.toFixed(2)} offline`, !ok);
   });
 
-  // Weekly Summary Copy + Export / Import JSON
+  document.getElementById('btnExportExpensesCsv').addEventListener('click', () => {
+    const headers = ['date', 'time', 'category', 'vendor', 'item', 'price_usd', 'reaction', 'notes'];
+    const lines = [headers.join(',')];
+    [...state.expenses].sort((a, b) => a.date.localeCompare(b.date)).forEach((ex) => {
+      lines.push([
+        ex.date, ex.time || '', ex.category, ex.vendor || '', ex.item,
+        (Number(ex.price) || 0).toFixed(2), ex.reaction || '', ex.feelingNote || ex.note || ''
+      ].map(csvCell).join(','));
+    });
+    downloadFile(`expenses_${todayISO()}.csv`, 'text/csv;charset=utf-8', lines.join('\n'));
+    showToast('Expenses CSV exported');
+  });
+
+  document.getElementById('btnExportDailyCsv').addEventListener('click', () => {
+    const headers = ['date', 'weight_kg', 'waist_in', 'sleep_hrs', 'rhr_bpm', 'water_L', 'kcal', 'protein_g', 'fat_g', 'carbs_g', 'fiber_g', 'energy', 'reflux', 'note'];
+    const lines = [headers.join(',')];
+    [...state.dailyLogs].sort((a, b) => a.date.localeCompare(b.date)).forEach((l) => {
+      const m = calcAllDayMacros(l);
+      lines.push([
+        l.date, l.weight || '', l.waist || '', l.sleepHrs || '', l.rhr || '',
+        l.waterL != null ? l.waterL : '', m.kcal, m.p, m.f, m.c, m.fib, l.energy || '', l.reflux || '', l.note || ''
+      ].map(csvCell).join(','));
+    });
+    downloadFile(`daily_logs_${todayISO()}.csv`, 'text/csv;charset=utf-8', lines.join('\n'));
+    showToast('Daily logs CSV exported');
+  });
+
+  // Summary Copy & JSON Backup
   document.getElementById('btnCopySummary').addEventListener('click', () => {
     const recent = [...state.dailyLogs].filter((l) => !l.isBaseline).sort((a, b) => a.date.localeCompare(b.date)).slice(-7);
     const weights = recent.map((d) => d.weight).filter(Boolean);
@@ -1411,16 +1919,17 @@
     const avgWater = waters.length ? (waters.reduce((a, b) => a + b, 0) / waters.length).toFixed(2) : 'N/A';
     const sleepOn = recent.filter((d) => d.activities && d.activities.wakeOnTime && d.activities.wakeOnTime.done).length;
     const wkStart = getMondayISO(todayISO());
-    const wkEx = state.expenses.filter((e) => e.date >= wkStart);
-    const wkSum = wkEx.reduce((a, b) => a + (Number(b.price) || 0), 0);
+    const wkSum = state.expenses.filter((e) => e.date >= wkStart).reduce((a, b) => a + (Number(b.price) || 0), 0);
     const pmName = (config.privateMarkers && config.privateMarkers.pulseLabel) || 'AM';
-    const pulseStrong = recent.filter((d) => d.pulse && (d.pulse.status === 'Strong' || d.pulse.status === 'Light')).length;
+    const pulseCount = recent.filter((d) => d.pulse && (d.pulse.status === 'Strong' || d.pulse.status === 'Light')).length;
+    const tr = calcRollingWeightTrend();
+    const rateTxt = tr.ratePerWk !== null ? ` (${tr.ratePerWk >= 0 ? '+' : ''}${tr.ratePerWk.toFixed(2)} kg/wk)` : '';
     const recentWo = [...state.workouts].filter((w) => !w.isBaseline).slice(-5);
 
     const summary = [
       `Weekly Check-In (${todayISO()})`,
-      `• Days Logged: ${recent.length}/7 | Avg Weight: ${avgW} kg | Avg Water: ${avgWater} L`,
-      `• Sleep On-Schedule: ${sleepOn}/7 | ${pmName}: ${pulseStrong}/${recent.length}`,
+      `• Days Logged: ${recent.length}/7 | Avg Weight: ${avgW} kg${rateTxt} | Avg Water: ${avgWater} L`,
+      `• Sleep On-Schedule: ${sleepOn}/7 | ${pmName}: ${pulseCount}/${recent.length}`,
       `• This Week Food Spend: $${wkSum.toFixed(2)}`,
       `• Workouts Logged: ${recentWo.length}`,
       ...recentWo.map((w) => `  - ${w.date} ${w.day}: ${(w.exercises || []).filter((e) => e.sets && e.sets.length).map((e) => `${e.name} (${e.sets[0].w}x${e.sets[0].r})`).slice(0, 3).join(', ')}`)
@@ -1437,10 +1946,7 @@
     };
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(summary).then(
-        () => showToast('Weekly summary copied!'),
-        openBox
-      );
+      navigator.clipboard.writeText(summary).then(() => showToast('Weekly summary copied!'), openBox);
     } else {
       openBox();
     }
@@ -1451,13 +1957,7 @@
   });
 
   document.getElementById('btnExportJson').addEventListener('click', () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `tracker_backup_${todayISO()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadFile(`tracker_backup_${todayISO()}.json`, 'application/json', JSON.stringify(state, null, 2));
     showToast('Backup JSON downloaded');
   });
 
@@ -1468,14 +1968,9 @@
     reader.onload = async () => {
       try {
         const parsed = normalizeState(JSON.parse(reader.result));
-        const ok = await commitState((st) => {
-          st.dailyLogs = parsed.dailyLogs;
-          st.workouts = parsed.workouts;
-          st.expenses = parsed.expenses;
-          st.clinic = parsed.clinic;
-        }, 'Import JSON backup');
+        const ok = await queueAndSyncOp('importBackup', parsed, 'Import JSON backup');
         renderAll();
-        if (ok) showToast('Backup imported & synced to private GitHub!');
+        showToast(ok ? 'Backup imported & synced!' : 'Backup queued locally', !ok);
       } catch (err) {
         showToast('Invalid JSON backup file', true);
       }
@@ -1483,6 +1978,5 @@
     reader.readAsText(file);
   });
 
-  // Boot
   initAuth();
 })();
