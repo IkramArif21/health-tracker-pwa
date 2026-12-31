@@ -1,0 +1,25 @@
+{
+  "name": "H27 Daily Tracker",
+  "short_name": "H27",
+  "description": "Mobile-first personal wellness, meal, workout, hydration, and budget tracker synced with your private GitHub repository.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1120",
+  "theme_color": "#152c4e",
+  "icons": [
+    {
+      "src": "./icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
